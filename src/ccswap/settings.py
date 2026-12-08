@@ -301,6 +301,7 @@ class MenuBarConfig:
     refresh_interval: int = 60
     auto_switch_enabled: bool = False
     codex_auto_switch_enabled: bool = False
+    hidden_providers: str | None = None  # comma-separated provider ids
 
 
 _SECTION_DEFAULT_SOURCES = {
@@ -628,6 +629,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "menubar", "codexAutoSwitch", "codex_auto_switch_enabled", "bool",
             help="Run Codex auto-switching inside the menu bar app",
+        ),
+        SettingSpec(
+            "menubar", "hiddenProviders", "hidden_providers", "string",
+            help="Comma-separated providers to hide from the menu bar (claude, codex, agy)",
         ),
     )
 }
@@ -1204,6 +1209,7 @@ def _menubar_from_section(section: dict) -> MenuBarConfig:
         ok = (
             value in spec.choices if spec.kind == "choice"
             else isinstance(value, bool) if spec.kind == "bool"
+            else isinstance(value, str) and bool(value.strip()) if spec.kind == "string"
             else isinstance(value, int) and not isinstance(value, bool) and spec.lo <= value <= spec.hi
         )
         if ok:

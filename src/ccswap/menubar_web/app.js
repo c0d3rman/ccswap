@@ -267,11 +267,28 @@
       onclick: (e) => { e.stopPropagation(); doSwitch(prov, acct); } });
   }
 
+  // One line per window: name, bar, % and time until reset. Plans without a 5h window
+  // (e.g. Ultra) get no 5h line; an account with no readings at all keeps both placeholders.
   function miniBars(acct) {
     const ws = wins(acct);
-    const a = pick(ws, "5h"), b = pick(ws, "wk");
-    const line = (name, x) => [h("span", { text: name }), x ? bar(x.w.pct) : h("div", { class: "bar" })];
-    return h("div", { class: "mini2" }, ...line("5h", a), ...line("wk", b));
+    const has = (kind) => ws.some((x) => x.kind === kind && !x.model);
+    const any = ws.length > 0;
+    const firstOf = (kind) => ws.find((x) => x.kind === kind && !x.model) || null;
+    const line = (name, x) => {
+      const w = x && x.w;
+      const known = !!w && typeof w.pct === "number";
+      const reset = w && w.resetsAt ? (Date.parse(w.resetsAt) <= Date.now() ? "reset" : countdown(w.resetsAt)) : "";
+      const title = w ? `${name === "5h" ? "5-hour" : "Weekly"}: ${known ? quotaLabel(w.pct) : "unknown"}${w.resetsAt ? ". " + resetLine(w.resetsAt) : ""}` : null;
+      return [h("span", { text: name, title }), w ? bar(w.pct) : h("div", { class: "bar" }),
+        h("span", { class: "mp " + (known ? level(w.pct) : ""), title, text: known ? `${round(displayPct(w.pct))}%` : "?" }),
+        h("span", { class: "mr", title, text: reset })];
+    };
+    const rows = [];
+    for (const [kind, name] of [["5h", "5h"], ["wk", "wk"]]) {
+      if (any && !has(kind)) continue;
+      rows.push(...line(name, pick(ws, kind) || firstOf(kind)));
+    }
+    return h("div", { class: "mini2" }, ...rows);
   }
   // The account's use-plan line, worded as `ccswap list`'s "use" row; null when it has none.
   function useLine(acct) {
@@ -295,7 +312,7 @@
       const row = h("div", { class: "acct" }, email, miniBars(acct), switchButton(prov, acct));
       return use ? h("div", { class: "acctwrap" }, row, use) : row;
     }
-    return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email), use, h("div", { class: "actions" }, miniBars(acct), h("span", { class: "spacer" }), switchButton(prov, acct),
+    return h("div", { class: "acctwrap" }, h("div", { class: "acct" }, email, miniBars(acct)), use, h("div", { class: "actions" }, h("span", { class: "spacer" }), switchButton(prov, acct),
       caps.disable ? actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }) : null,
       actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number })));
   }

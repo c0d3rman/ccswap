@@ -376,6 +376,9 @@ class MenuBarController:
             mode = load_ui_settings(self.backup_root).effective_quota_display
             changed = changed or mode != self.quota_display
             self.quota_display = mode
+            hidden = MenuBarSettings.load(self.backup_root).hidden_providers
+            changed = changed or hidden != self.settings.hidden_providers
+            self.settings.hidden_providers = hidden
         note, self._claude_note = self._claude_note, None
         if note is not None:
             ok, message = note
@@ -462,7 +465,7 @@ class MenuBarController:
         actives = {
             pid: s.adapted["active_usage"]
             for pid, s in self.states.items()
-            if s.adapted and s.adapted["active_email"] is not None
+            if s.adapted and s.adapted["active_email"] is not None and pid not in self.settings.hidden()
         }
         return resolve_title_provider(self.settings.title_provider, actives)
 
@@ -1037,7 +1040,10 @@ def build_payload(controller: MenuBarController) -> dict:
     label, attention = controller.health()
     settings = controller.settings
     providers = []
+    hidden = settings.hidden()
     for pid, spec in controller.providers.items():
+        if pid in hidden:
+            continue
         state = controller.states[pid]
         snap = state.snapshot
         section = None

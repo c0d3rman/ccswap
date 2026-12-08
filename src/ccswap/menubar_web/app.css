@@ -74,7 +74,10 @@ footer span { flex: 1; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, var(--neutral)); flex: none; }
 .acct { display: flex; align-items: center; gap: 8px; padding: 6px 0 0; margin-top: 8px; }
 .acct .em { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mini2 { display: grid; grid-template-columns: auto 52px; gap: 2px 5px; font-size: 9px; color: var(--muted); align-items: center; }
+.mini2 { display: grid; grid-template-columns: auto 34px 28px 40px; gap: 2px 5px; font-size: 9px; color: var(--muted); align-items: center; }
+.mini2 .mp { font-size: 10px; font-weight: 600; text-align: right; color: var(--level); font-variant-numeric: tabular-nums; }
+.mini2 .mp:not(.ok):not(.warn):not(.bad) { color: var(--muted); }
+.mini2 .mr { font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .bar { height: 3px; border-radius: 2px; background: var(--track); overflow: hidden; }
 .bar i { display: block; height: 100%; border-radius: 2px; background: var(--level); }
 .big .bar { height: 8px; border-radius: 4px; position: relative; overflow: visible; }

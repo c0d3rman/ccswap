@@ -739,3 +739,23 @@ def test_window_past_its_reset_has_no_figure_in_the_payload():
     assert seven["pct"] is None and not set(seven) & set(mc._PACE_FIELDS)
     assert fable["pct"] == 22.0 and fable["expectedPct"] == 30.0
     assert bare["pct"] == 0.0
+
+
+def test_hidden_providers_leave_the_payload_and_auto_title(env):
+    ctl = refreshed(env)
+    ctl.settings.title_provider = "auto"
+    assert ctl.title_provider() == "codex"
+    ctl.settings.hidden_providers = " codex , agy"
+    assert [e["id"] for e in ctl.payload()["providers"]] == ["claude"]
+    assert ctl.title_provider() == "claude"
+
+
+def test_hidden_providers_set_from_the_cli_apply_on_tick(env):
+    from ccswap.settings import set_setting
+
+    ctl = refreshed(env)
+    set_setting(env.root, "menubar.hiddenProviders", "agy")
+    ctl.tick()
+    assert ctl.settings.hidden_providers == "agy"
+    assert [e["id"] for e in ctl.payload()["providers"]] == ["claude", "codex"]
+    assert mc.MenuBarSettings.load(env.root).hidden() == frozenset({"agy"})

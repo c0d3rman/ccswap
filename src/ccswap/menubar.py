@@ -115,6 +115,11 @@ class MenuBarSettings:
     refresh_interval: int = 60
     auto_switch_enabled: bool = False
     codex_auto_switch_enabled: bool = False
+    hidden_providers: str | None = None  # comma-separated provider ids kept out of the menu bar
+
+    def hidden(self) -> frozenset[str]:
+        """Provider ids from ``hidden_providers``."""
+        return frozenset(p.strip() for p in (self.hidden_providers or "").split(",") if p.strip())
 
     @classmethod
     def load(cls, backup_root: Path) -> "MenuBarSettings":
