@@ -187,28 +187,25 @@
   }
   const canSwitch = (prov, acct) => prov.capabilities.switch && !acct.active;
 
-  // One line per window: name, bar, % and time until reset. Plans without a 5h window
-  // (e.g. Ultra) get no 5h line; an account with no readings at all keeps both placeholders.
-  function miniBars(acct) {
+  // Two fixed columns, 5h then weekly, so the numbers line up down the list. Each shows the
+  // % in large type, a thin bar, and the window name with the time until it resets. A plan
+  // with no 5h window (e.g. Ultra) leaves that column empty.
+  function stats(acct) {
     const ws = wins(acct);
-    const has = (kind) => ws.some((x) => x.kind === kind && !x.model);
     const any = ws.length > 0;
-    const firstOf = (kind) => ws.find((x) => x.kind === kind && !x.model) || null;
-    const line = (name, x) => {
+    const cell = (kind, name) => {
+      const x = pick(ws, kind) || ws.find((y) => y.kind === kind && !y.model);
+      if (!x && any) return h("div", { class: "stat none" });
       const w = x && x.w;
       const known = !!w && typeof w.pct === "number";
       const reset = w && w.resetsAt ? (Date.parse(w.resetsAt) <= Date.now() ? "reset" : countdown(w.resetsAt)) : "";
       const title = w ? `${name === "5h" ? "5-hour" : "Weekly"}: ${known ? quotaLabel(w.pct) : "unknown"}${w.resetsAt ? ". " + resetLine(w.resetsAt) : ""}` : null;
-      return [h("span", { text: name, title }), w ? bar(w.pct) : h("div", { class: "bar" }),
-        h("span", { class: "mp " + (known ? level(w.pct) : ""), title, text: known ? `${round(displayPct(w.pct))}%` : "?" }),
-        h("span", { class: "mr", title, text: reset })];
+      return h("div", { class: "stat " + (known ? level(w.pct) : "unknown"), title },
+        h("span", { class: "pct" }, known ? String(round(displayPct(w.pct))) : "?", known ? h("small", { text: "%" }) : null),
+        bar(w ? w.pct : null),
+        h("span", { class: "rs" }, h("b", { text: name }), reset ? " " + reset : ""));
     };
-    const rows = [];
-    for (const [kind, name] of [["5h", "5h"], ["wk", "wk"]]) {
-      if (any && !has(kind)) continue;
-      rows.push(...line(name, pick(ws, kind) || firstOf(kind)));
-    }
-    return h("div", { class: "mini2" }, ...rows);
+    return [cell("5h", "5h"), cell("wk", "wk")];
   }
   // The account's use-plan line, worded as `ccswap list`'s "use" row; null when it has none.
   function useLine(acct) {
@@ -230,13 +227,13 @@
     const switching = busy === keyOf({ action: "switch", provider: prov.id, number: acct.number });
     const click = canSwitch(prov, acct) && !busy;
     const name = h("span", { class: "em", title: label(acct) },
-      acct.active ? h("i", { class: "live", title: "Active" }) : null,
       h("span", { text: label(acct) }),
-      acct.disabled ? h("small", { text: " disabled" }) : null);
+      acct.active ? h("small", { class: "live", text: "active" }) : null,
+      acct.disabled ? h("small", { text: "disabled" }) : null);
     const row = h("div", { class: "acct" + (acct.active ? " on" : "") + (click ? " go" : "") + (switching ? " busy" : ""),
       title: click ? `Switch to ${label(acct)}` : null, role: click ? "button" : null,
       onclick: click ? (e) => { e.stopPropagation(); doSwitch(prov, acct); } : null },
-      name, switching ? h("span", { class: "muted", text: BUSY_TEXT.switch }) : miniBars(acct));
+      name, ...(switching ? [h("span", { class: "muted busyline", text: BUSY_TEXT.switch })] : stats(acct)));
     if (!manage) return row;
     const tools = [
       caps.disable ? actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }, "btn sm") : null,
@@ -262,9 +259,8 @@
   function overviewCard(prov) {
     const card = accent(h("section", { class: "pcard" }), prov.id);
     const open = () => { tab = prov.id; pending = null; draw(); };
-    card.append(h("div", { class: "head" }, ltile(prov.id, true),
-      h("span", { class: "name", text: prov.label }), h("span", { class: "spacer" }),
-      h("button", { class: "link", text: "Manage ›", onclick: open })));
+    card.append(h("div", { class: "head go", title: `Open ${prov.label}`, onclick: open }, ltile(prov.id, true),
+      h("span", { class: "name", text: prov.label })));
     if (prov.error) card.append(h("div", { class: "err", text: prov.error }));
     const fail = failureRow(prov);
     if (fail) card.append(fail); // append(null) would print "null"
@@ -310,7 +306,6 @@
     if (fail) wrap.append(h("div", { class: "card" }, fail));
     const plan = planOf(prov);
     wrap.append(h("div", { class: "row phead" },
-      strip() ? null : h("button", { class: "link", text: "‹ All", onclick: () => { tab = "overview"; draw(); } }),
       h("span", { class: "title", text: prov.label }),
       plan ? h("span", { class: "chip plan", text: plan }) : null, h("span", { class: "spacer" }),
       caps.autoSwitch && prov.autoSwitch
@@ -491,12 +486,10 @@
     const ps = data.providers.filter((p) => (p.accounts || []).length || p.error && p.id === "claude");
     return ps.length ? ps : data.providers.slice(0, 1);
   }
-  const strip = () => shown().length > 1;
   function drawTabs() {
     const tabs = document.getElementById("tabs");
     const mk = (id, kid, name, tipText) => h("button", { role: "tab", class: tab === id ? "sel" : "", title: tipText || name, "aria-label": name,
       onclick: () => { tab = id; pending = null; draw(); } }, kid);
-    if (!strip()) { tabs.replaceChildren(); return; }
     tabs.replaceChildren(mk("overview", h("span", { class: "all", text: "All" }), "All"),
       ...shown().map((p) => {
         const { ring, tipText } = tabRing(p);
