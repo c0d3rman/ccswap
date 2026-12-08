@@ -24,6 +24,7 @@ BRIDGE_ACTIONS = frozenset({
     "toggleDisabled", "remove", "addLogin", "addToken", "setTitleProvider",
     "setTitlePct", "setQuotaDisplay", "toggleQuotaLabel", "setInterval", "setThreshold", "toggleName", "toggleScoped",
     "setStyle", "setLaunchAtLogin", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
+    "resumeAuto",
 })
 
 WEB_DIR = Path(__file__).with_name("menubar_web")
@@ -103,10 +104,12 @@ def dispatch(controller, body, confirm=None) -> dict | None:
             note = getattr(controller, "last_note", None)
             if changed is False and isinstance(note, str):
                 reply["note"] = note
-        elif action in ("toggleAuto", "restartEngine"):
+        elif action in ("toggleAuto", "restartEngine", "resumeAuto"):
             if not caps.auto_switch:
                 return bad()
-            if action == "restartEngine":
+            if action == "resumeAuto":
+                reply["ok"] = bool(controller.resume_auto(pid))
+            elif action == "restartEngine":
                 reply["ok"] = bool(controller.restart_engine(pid))
             else:
                 enabled = get("enabled")
@@ -196,14 +199,14 @@ def dispatch(controller, body, confirm=None) -> dict | None:
 
 
 _PROVIDER_ACTIONS = frozenset({
-    "switch", "rotate", "toggleAuto", "restartEngine", "toggleDisabled",
+    "switch", "rotate", "toggleAuto", "restartEngine", "resumeAuto", "toggleDisabled",
     "remove", "addLogin",
 })
 
 
 # Credential writes, Keychain reads and network calls: seconds on the main
 # thread would freeze the page's spinner, so they run on an action thread.
-BACKGROUND_ACTIONS = frozenset({"switch", "rotate", "remove", "addLogin", "addToken", "refreshCreds", "upgrade"})
+BACKGROUND_ACTIONS = frozenset({"switch", "rotate", "remove", "addLogin", "addToken", "refreshCreds", "upgrade", "resumeAuto"})
 # Allowed while one runs: a page reload, and a refresh that only starts its own worker.
 WHILE_BUSY = frozenset({"ready", "refresh"})
 

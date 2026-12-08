@@ -1061,6 +1061,61 @@ class AutoSwitchEngine:
 
     # -- quarantine -----------------------------------------------------------
 
+    # -- manual hold ----------------------------------------------------------
+    # A hand-picked account is left alone: no consume-first nudge or return
+    # home moves off it until it reaches the threshold or the hold is released.
+
+    def _observe_active(self, state: dict, current: str) -> dict:
+        """Record the active account; an unexplained change starts a manual hold.
+
+        The engine notes each account it switches to (``lastSeenActive``), so
+        finding a different one active means someone switched by hand. With no
+        record yet (first run) the account is adopted without a hold.
+        """
+        if "lastSeenActive" in state and str(state["lastSeenActive"]) == str(current):
+            return state
+
+        def note(s: dict) -> None:
+            prev = s.get("lastSeenActive")
+            if prev is not None and str(prev) != str(current):
+                s["manualHold"] = str(current)
+            s["lastSeenActive"] = str(current)
+
+        return self._mutate_state(note)
+
+    @staticmethod
+    def _held(state: dict, current: str | None) -> bool:
+        hold = state.get("manualHold")
+        return hold is not None and current is not None and str(hold) == str(current)
+
+    def note_manual_switch(self, number: str) -> None:
+        """A switch made by hand from this process: hold it at once, before the next tick."""
+        def note(s: dict) -> None:
+            s["manualHold"] = str(number)
+            s["lastSeenActive"] = str(number)
+
+        self._mutate_state(note)
+
+    def release_manual_hold(self) -> None:
+        """Let the engine manage the active account again, and tick now."""
+        current = self.switcher.current_account_number()
+
+        def release(s: dict) -> None:
+            s.pop("manualHold", None)
+            if current is not None:
+                s["lastSeenActive"] = str(current)
+
+        self._mutate_state(release)
+        self.wake()
+
+    def manual_hold(self) -> str | None:
+        """The hand-picked account the engine is leaving alone, if any."""
+        state = self._read_state()
+        hold = state.get("manualHold")
+        if hold is None or str(hold) != str(state.get("lastSeenActive")):
+            return None  # moved on since (the engine or another hand switch)
+        return str(hold)
+
     def _quarantine(self, number: str, email: str, reason: str) -> None:
         creds = self.switcher.read_account_credentials(number, email)
         fingerprint = _refresh_fingerprint(creds) if creds else None
@@ -1761,9 +1816,14 @@ class AutoSwitchEngine:
 
                 state = self._mutate_state(end_park)
 
+        if not self.dry_run:
+            state = self._observe_active(state, current)
+        held = self._held(state, current)
+
         home_num = self._account_slot(settings.home_account, "autoswitch.homeAccount")
         if (
             home_num is not None and home_num != current and home_num not in quarantined
+            and not held
             # Returning home is a voluntary move; a standby home waits until no regular account has room.
             and home_num not in {num for num, _ in self.switcher.standby_accounts()}
         ):
@@ -1859,6 +1919,12 @@ class AutoSwitchEngine:
                 # or it would flap with the return-home rule.
                 if settings.strategy != "consume-first" or current == home_num:
                     self._emit(self._below_threshold_event(usage.get(current), active_headroom))
+                    return TickOutcome.NO_ACTION
+                if held:
+                    self._emit(NoSwitchEvent(
+                        reason="manual-hold",
+                        detail=f"keeping hand-picked account {current} until it reaches the threshold",
+                    ))
                     return TickOutcome.NO_ACTION
                 # consume-first: below the threshold we still proactively move to
                 # whichever account's weekly window resets soonest, to burn the
@@ -3486,6 +3552,8 @@ class AutoSwitchEngine:
             state["schemaVersion"] = STATE_SCHEMA_VERSION
             state["lastSwitchAt"] = self.clock()
             state["lastSwitchTo"] = number
+            state["lastSeenActive"] = str(number)
+            state.pop("manualHold", None)
             # WHERE we came from, so the next tick can refuse to undo this,
             # and WHAT IT LOOKED LIKE, so that refusal has a release that burn
             # cannot fake. See `_left_account_recovered` for why the present

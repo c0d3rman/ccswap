@@ -232,7 +232,7 @@ def test_codex_engine_crash_surfaces_as_engine_stopped(env):
     assert state.engine is None and state.engine_failure == "RuntimeError: boom"
     assert any("Codex auto-switch stopped" in n[1] for n in env.notes)
     entry = {p["id"]: p for p in ctl.payload()["providers"]}["codex"]
-    assert entry["autoSwitch"] == {"enabled": True, "running": False, "failure": "RuntimeError: boom"}
+    assert entry["autoSwitch"] == {"enabled": True, "running": False, "failure": "RuntimeError: boom", "hold": None}
 
 
 def test_crashing_run_loop_posts_engine_stopped(env, monkeypatch):
@@ -461,7 +461,7 @@ def test_payload_keys_and_provider_entries(env):
         assert {"autoSwitch", "refreshing", "addToken"} <= set(entry)
     claude = p["providers"][0]
     assert claude["activeAccountNumber"] == 1 and claude["addToken"] is True
-    assert claude["autoSwitch"] == {"enabled": False, "running": False, "failure": None}
+    assert claude["autoSwitch"] == {"enabled": False, "running": False, "failure": None, "hold": None}
     row = claude["accounts"][0]
     assert {"number", "email", "alias", "active", "disabled", "windows", "windowsSource",
             "usageStatus", "usage", "note", "loginNote"} <= set(row)
@@ -759,3 +759,47 @@ def test_hidden_providers_set_from_the_cli_apply_on_tick(env):
     assert ctl.settings.hidden_providers == "agy"
     assert [e["id"] for e in ctl.payload()["providers"]] == ["claude", "codex"]
     assert mc.MenuBarSettings.load(env.root).hidden() == frozenset({"agy"})
+
+
+class Holding(Silent):
+    """Engine with the manual-hold API, recording what the controller asks of it."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.hold, self.calls = None, []
+
+    def note_manual_switch(self, number):
+        self.calls.append(("note", number))
+        self.hold = number
+
+    def manual_hold(self):
+        return self.hold
+
+    def release_manual_hold(self):
+        self.calls.append(("release",))
+        self.hold = None
+
+
+def test_manual_switch_holds_and_resume_releases(env, monkeypatch):
+    monkeypatch.setattr(mc, "_engine_class", lambda pid: Holding if pid == "claude" else None)
+    ctl = refreshed(env)
+    env.ctl._spawn = lambda fn, *a: None
+    assert ctl.set_auto("claude", True)
+    engine = ctl.states["claude"].engine
+    assert engine.calls == [("release",)]  # turning auto on adopts whatever is active
+    assert ctl.switch_to("claude", 2)
+    assert engine.calls[-1] == ("note", "2")
+    assert ctl.payload()["providers"][0]["autoSwitch"]["hold"] == 2
+    assert ctl.resume_auto("claude")
+    assert ctl.payload()["providers"][0]["autoSwitch"]["hold"] is None
+    assert ctl.resume_auto("codex") is False  # no engine there
+
+
+def test_resume_auto_goes_through_the_bridge(env, monkeypatch):
+    monkeypatch.setattr(mc, "_engine_class", lambda pid: Holding if pid == "claude" else None)
+    ctl = refreshed(env)
+    env.ctl._spawn = lambda fn, *a: None
+    ctl.set_auto("claude", True)
+    reply = menubar_popover.dispatch(ctl, {"action": "resumeAuto", "provider": "claude"})
+    assert reply == {"ok": True, "action": "resumeAuto"}
+    assert menubar_popover.dispatch(ctl, {"action": "resumeAuto", "provider": "agy"})["ok"] is False

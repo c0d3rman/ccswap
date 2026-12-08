@@ -74,13 +74,15 @@ footer span { flex: 1; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, var(--neutral)); flex: none; }
 .acct { display: grid; grid-template-columns: minmax(0, 1fr) 64px 64px; align-items: center; column-gap: 12px;
   padding: 7px 8px; margin: 2px -8px 0; border-radius: 9px; }
-.acct .em { min-width: 0; display: flex; flex-direction: column; gap: 1px; font-size: 13px; }
-.acct .em > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.acct .em small { color: var(--muted); font-size: 10px; font-weight: 500; }
-.acct .em small.live { color: var(--ok); }
+.acct .em { min-width: 0; position: relative; font-size: 13px; display: block; }
+.acct .em > span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acct .em .spin1 { position: absolute; right: 0; top: 50%; width: 10px; height: 10px; margin-top: -5px; border-radius: 50%;
+  border: 1.5px solid var(--ok); border-right-color: transparent; animation: spin .8s linear infinite; }
+.acct.wait { animation: pulse 1.2s ease-in-out infinite; }
+@keyframes pulse { 50% { background: rgba(61,220,116,.16); } }
+.chip.resume { color: var(--warn); border-color: rgba(255,176,32,.35); background: rgba(255,176,32,.12); cursor: pointer; }
 .acct.on { background: rgba(61,220,116,.08); box-shadow: inset 3px 0 0 var(--ok); }
 .acct.on .em > span { font-weight: 600; }
-.acct .busyline { grid-column: 2 / 4; text-align: right; }
 .stat { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .stat .pct { font-size: 18px; font-weight: 700; line-height: 1; color: var(--level); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
 .stat .pct small { font-size: 11px; font-weight: 600; margin-left: 1px; }
@@ -174,3 +176,4 @@ img[data-p="codex"] { transform: scale(1.15); } img[data-p="agy"] { transform: s
 /* per-account tools in the provider tab appear on hover only (and while one of them runs) */
 .acctwrap .actions.tools { display: none; }
 .acctwrap:hover .actions.tools, .acctwrap .actions.tools:has(.busy) { display: flex; }
+.acct.wait .em { padding-right: 16px; }

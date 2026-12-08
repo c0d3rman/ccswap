@@ -735,7 +735,35 @@ class MenuBarController:
         sw = self._usable(provider_id, spec and spec.capabilities.switch)
         if sw is None or not self._guard(lambda: sw.switch_to(str(number))):
             return False
+        engine = self.states[provider_id].engine
+        if engine is not None and hasattr(engine, "note_manual_switch"):
+            try:  # hold the hand-picked account so auto-switch doesn't undo it
+                engine.note_manual_switch(str(number))
+            except Exception:
+                self._logger.warning("couldn't record the manual hold", exc_info=True)
         self._notified_switch(spec)
+        return self._done(provider_id)
+
+    def manual_hold(self, provider_id: str) -> int | None:
+        """The account auto-switch is leaving alone after a hand switch, if any."""
+        state = self.states.get(provider_id)
+        engine = state.engine if state else None
+        if engine is None or not hasattr(engine, "manual_hold"):
+            return None
+        try:
+            hold = engine.manual_hold()
+            return int(hold) if hold is not None else None
+        except Exception:
+            return None
+
+    def resume_auto(self, provider_id: str) -> bool:
+        """Release a manual hold: auto-switch manages the active account again."""
+        state = self.states.get(provider_id)
+        engine = state.engine if state else None
+        if engine is None or not hasattr(engine, "release_manual_hold"):
+            return False
+        if not self._guard(engine.release_manual_hold):
+            return False
         return self._done(provider_id)
 
     def rotate(self, provider_id: str, strategy: str | None) -> bool:
@@ -872,6 +900,10 @@ class MenuBarController:
             return False
         if enabled:
             self._start_engine(provider_id)
+            engine = self.states[provider_id].engine
+            if engine is not None and hasattr(engine, "release_manual_hold"):
+                # turning auto on is itself a "resume": don't hold whatever is active now
+                self._guard(engine.release_manual_hold)
         else:
             self._stop_engine(provider_id)
         return True
@@ -1058,6 +1090,7 @@ def build_payload(controller: MenuBarController) -> dict:
             {
                 "enabled": controller._auto_enabled(pid),
                 "running": state.engine is not None,
+                "hold": controller.manual_hold(pid),
                 "failure": state.engine_failure,
             }
             if caps.auto_switch

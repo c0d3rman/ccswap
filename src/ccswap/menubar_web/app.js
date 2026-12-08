@@ -180,12 +180,27 @@
     return ro ? chipWarn(`Runs out around ${clock(ro.at)}, ${dur(ro.before)} before the reset`) : null;
   }
 
-  // One click switches: the reply's note already says to restart running sessions.
+  // One click switches. The clicked row shows as active at once, with a spinner, until a
+  // payload confirms it (or the switch fails, which puts the old one back).
+  let switchTo = null; // {provider, number, until}
   function doSwitch(prov, acct) {
     pending = null;
+    switchTo = { provider: prov.id, number: acct.number, until: Date.now() + 30000 };
     act({ action: "switch", provider: prov.id, number: acct.number });
   }
-  const canSwitch = (prov, acct) => prov.capabilities.switch && !acct.active;
+  const switching = (prov) => switchTo && switchTo.provider === prov.id && switchTo.until > Date.now() ? switchTo : null;
+  const isActive = (prov, acct) => { const sw = switching(prov); return sw ? acct.number === sw.number : !!acct.active; };
+  const canSwitch = (prov, acct) => prov.capabilities.switch && !isActive(prov, acct);
+  // Auto-switch is leaving a hand-picked account alone: offer to hand control back.
+  function resumeButton(prov) {
+    const hold = prov.autoSwitch && prov.autoSwitch.enabled ? prov.autoSwitch.hold : null;
+    if (hold == null) return null;
+    const mine = busy === keyOf({ action: "resumeAuto", provider: prov.id });
+    return h("button", { class: "chip resume" + (mine ? " busy" : ""), disabled: !!busy,
+      title: `Auto-switch is keeping your pick (#${hold}) until it reaches the threshold. Click to let it switch again.`,
+      onclick: (e) => { e.stopPropagation(); act({ action: "resumeAuto", provider: prov.id }); } },
+      mine ? "Resuming…" : "Resume auto-switch");
+  }
 
   // Two fixed columns, 5h then weekly, so the numbers line up down the list. Each shows the
   // % in large type, a thin bar, and the window name with the time until it resets. A plan
@@ -224,26 +239,27 @@
   // the provider tab adds Disable/Remove under it.
   function accountRow(prov, acct, manage) {
     const caps = prov.capabilities;
-    const switching = busy === keyOf({ action: "switch", provider: prov.id, number: acct.number });
-    const click = canSwitch(prov, acct) && !busy;
-    const name = h("span", { class: "em", title: label(acct) },
-      h("span", { text: label(acct) }),
-      acct.active ? h("small", { class: "live", text: "active" }) : null,
-      acct.disabled ? h("small", { text: "disabled" }) : null);
-    const row = h("div", { class: "acct" + (acct.active ? " on" : "") + (click ? " go" : "") + (switching ? " busy" : ""),
+    const sw = switching(prov);
+    const on = isActive(prov, acct);
+    const wait = on && !!sw;
+    const click = canSwitch(prov, acct) && !busy && !sw;
+    const name = h("span", { class: "em", title: label(acct) + (acct.disabled ? " (disabled)" : "") },
+      h("span", { text: label(acct) + (acct.disabled ? " (disabled)" : "") }),
+      wait ? h("i", { class: "spin1", title: "Switching…", "aria-label": "Switching" }) : null);
+    const row = h("div", { class: "acct" + (on ? " on" : "") + (wait ? " wait" : "") + (click ? " go" : ""),
       title: click ? `Switch to ${label(acct)}` : null, role: click ? "button" : null,
       onclick: click ? (e) => { e.stopPropagation(); doSwitch(prov, acct); } : null },
-      name, ...(switching ? [h("span", { class: "muted busyline", text: BUSY_TEXT.switch })] : stats(acct)));
+      name, ...stats(acct));
     if (!manage) return row;
     const tools = [
       caps.disable ? actBtn(acct.disabled ? "Enable" : "Disable", { action: "toggleDisabled", provider: prov.id, number: acct.number, disabled: !acct.disabled }, "btn sm") : null,
       actBtn("Remove", { action: "remove", provider: prov.id, number: acct.number }, "btn sm bad"),
     ];
-    if (acct.active && prov.id === "claude") tools.unshift(actBtn("Refresh credentials", { action: "refreshCreds" }, "btn sm"));
+    if (on && prov.id === "claude") tools.unshift(actBtn("Refresh credentials", { action: "refreshCreds" }, "btn sm"));
     return h("div", { class: "acctwrap" }, row, useLine(acct), h("div", { class: "actions tools" }, h("span", { class: "spacer" }), ...tools));
   }
-  // Active account first, then the rest in slot order.
-  const ordered = (prov) => (prov.accounts || []).slice().sort((a, b) => (b.active - a.active) || (a.number - b.number));
+  // Slot order, always: rows never move when the active account changes.
+  const ordered = (prov) => (prov.accounts || []).slice().sort((a, b) => a.number - b.number);
 
   function autoOn(prov) { return !!(prov.autoSwitch && prov.autoSwitch.enabled); }
   function autoChip(text, onclick, title) {
@@ -260,7 +276,7 @@
     const card = accent(h("section", { class: "pcard" }), prov.id);
     const open = () => { tab = prov.id; pending = null; draw(); };
     card.append(h("div", { class: "head go", title: `Open ${prov.label}`, onclick: open }, ltile(prov.id, true),
-      h("span", { class: "name", text: prov.label })));
+      h("span", { class: "name", text: prov.label }), h("span", { class: "spacer" }), resumeButton(prov)));
     if (prov.error) card.append(h("div", { class: "err", text: prov.error }));
     const fail = failureRow(prov);
     if (fail) card.append(fail); // append(null) would print "null"
@@ -307,7 +323,7 @@
     const plan = planOf(prov);
     wrap.append(h("div", { class: "row phead" },
       h("span", { class: "title", text: prov.label }),
-      plan ? h("span", { class: "chip plan", text: plan }) : null, h("span", { class: "spacer" }),
+      plan ? h("span", { class: "chip plan", text: plan }) : null, h("span", { class: "spacer" }), resumeButton(prov),
       caps.autoSwitch && prov.autoSwitch
         ? (autoOn(prov) ? autoChip("Auto on", () => post({ action: "toggleAuto", provider: prov.id, enabled: false }))
           : h("button", { class: "chip", text: "Auto off", onclick: () => post({ action: "toggleAuto", provider: prov.id, enabled: true }) }))
@@ -537,6 +553,11 @@
       const modeChanged = data && (data.settings.quotaDisplay !== payload.settings.quotaDisplay ||
         data.settings.quotaLabels !== payload.settings.quotaLabels);
       data = payload;
+      if (switchTo) {
+        const p = data.providers.find((x) => x.id === switchTo.provider);
+        const now = p && (p.accounts || []).find((a) => a.active);
+        if (!p || (now && now.number === switchTo.number) || switchTo.until <= Date.now()) switchTo = null;
+      }
       if (editing() && !modeChanged) { dirty = true; drawHead(); return; } // keep the field while its saved threshold updates the header
       draw();
     },
@@ -545,6 +566,7 @@
       if (r.busy) { note = { text: r.error || "Another action is still running", bad: true, until: Date.now() + 5000 }; if (!editing()) draw(); return; }
       busy = null;
       clearTimeout(busyTimer);
+      if (r.action === "switch" && !r.ok) switchTo = null; // put the old active row back
       if (r.note && r.ok) note = { text: r.note, until: Date.now() + 8000 };
       else if (r.restart && r.ok) note = { text: "Restart running sessions to use the new account.", until: Date.now() + 8000 };
       else if (!r.ok && !r.cancelled) note = { text: r.error || "Action failed", bad: true, until: Date.now() + 5000 };
