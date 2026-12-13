@@ -1006,6 +1006,30 @@ def _guard_command(argv: list[str]) -> None:
         pass
 
 
+def _print_guard_coverage(coverage: dict, url: str) -> None:
+    """Print whether Claude Code is routed through the guard, and uncovered launchd jobs."""
+    routing = coverage.get("routing")
+    if routing == "routed":
+        print(f"  coverage: routed through the guard ({coverage.get('source')})")
+    elif routing == "conflict":
+        print(
+            f"  coverage: conflict, {coverage.get('source')} points at "
+            f"{coverage.get('baseUrl')}, not this guard"
+        )
+    else:
+        print(
+            f"  coverage: not routed; add \"env\": {{\"ANTHROPIC_BASE_URL\": \"{url}\"}} "
+            f"to {coverage.get('settingsPath')}"
+        )
+    if coverage.get("shellOverride"):
+        print(f"  shell: ANTHROPIC_BASE_URL={coverage['shellOverride']} is set in this shell, not the guard")
+    for agent in coverage.get("launchAgents") or []:
+        if agent.get("noAutoPick"):
+            print(f"  launchd: {agent['label']} starts Claude Code without account auto-pick ({agent['plist']})")
+        if agent.get("bypass"):
+            print(f"  launchd: {agent['label']} bypasses the guard: {agent['bypass']} ({agent['plist']})")
+
+
 def _guard_service(args) -> int:
     from ccswap import guard, launch_agent
 
@@ -1038,6 +1062,7 @@ def _guard_service(args) -> int:
             return 0
         url = guard.format_url(args.host, args.port)
         health = guard.health_check(args.host, args.port)
+        coverage = guard.coverage_report(args.host, args.port)
         if getattr(args, "json", False):
             svc = launch_agent.status(label=label) if sys.platform == "darwin" else None
             print(json.dumps({
@@ -1045,6 +1070,7 @@ def _guard_service(args) -> int:
                 "healthy": health is not None,
                 "health": health,
                 "service": svc,
+                "coverage": coverage,
             }, indent=2))
             return 0 if health is not None else 1
         code = 0
@@ -1052,14 +1078,22 @@ def _guard_service(args) -> int:
             code = _print_service_status(launch_agent.status(label=label), "Guard", "guard install")
         if health is not None:
             tripped = len(health.get("trippedAccounts") or health.get("trippedTokens") or {})
+            threshold = health.get("blockThreshold")
+            threshold_part = (
+                f", threshold={threshold:g}%"
+                if isinstance(threshold, (int, float)) and not isinstance(threshold, bool)
+                else ""
+            )
             print(
                 f"  proxy: {url} "
                 f"(forwarded={health.get('forwardedRequests', 0)}, "
                 f"blocked={health.get('blockedRequests', 0)}, "
-                f"tripped_accounts={tripped})"
+                f"tripped_accounts={tripped}{threshold_part})"
             )
+            _print_guard_coverage(coverage, url)
             return 0
         print(dimmed(f"  proxy: not responding at {url}"))
+        _print_guard_coverage(coverage, url)
         return code if code != 0 else 1
     except ClaudeSwitchError as exc:
         error(f"Error: {exc}")
@@ -1343,6 +1377,21 @@ def _codex_command(argv: list[str]) -> None:
     ):
         command = subcommands.add_parser(name, help=help_text)
         command.add_argument("--json", action="store_true")
+    check = subcommands.add_parser(
+        "check",
+        help="Exit 0 if Codex may start without spending credits (75 refuse, 69 unknown)",
+        description=(
+            "Decide whether a Codex launch would run on plan quota. Exits 0 when "
+            "quota is left, 75 when the 5-hour or weekly window is at 98%% or the "
+            "plan allowance is used up (the launch would spend credits), and 69 "
+            "when there is no fresh reading. Launchers call this before Codex starts."
+        ),
+    )
+    check.add_argument("--json", action="store_true")
+    check.add_argument(
+        "--override", action="store_true",
+        help="Record a deliberate launch past a refusal (logs and notifies; the exit code is unchanged)",
+    )
     run = subcommands.add_parser("run", help="Run Codex as a saved account", allow_abbrev=False)
     run.add_argument("account", nargs="?", metavar="NUM|EMAIL")
     run.add_argument("--require-session", action="store_true",
@@ -1421,6 +1470,20 @@ def _codex_command(argv: list[str]) -> None:
                                  shared=args.shared, codex_args=codex_args,
                                  env=os.environ, cwd=Path.cwd()))
         switcher = CodexAccountSwitcher(debug=args.debug)
+        if args.action == "check":
+            from ccswap import codex_gate
+            from ccswap.settings import load_settings
+
+            decision = codex_gate.check(switcher, load_settings(switcher.backup_dir))
+            if args.override and not decision.allowed:
+                codex_gate.record_override(switcher, decision)
+            if args.json:
+                print(json.dumps(decision.to_json()))
+            else:
+                verdict = "allowed" if decision.allowed else "refused"
+                print(f"Codex {verdict}: {decision.reason}",
+                      file=sys.stdout if decision.allowed else sys.stderr)
+            sys.exit(decision.code)
         if args.action == "list":
             switcher.list_accounts(json_output=args.json)
         elif args.action == "status":
@@ -1601,8 +1664,8 @@ def _emit_line(line: str) -> None:
         sys.stdout.flush()
 
 
-# How long shutdown waits quietly before saying it is waiting on Antigravity.
-_AGY_STOP_GRACE_S = 0.5
+# How long shutdown waits quietly before saying it is waiting on a side engine.
+_SIDE_STOP_GRACE_S = 0.5
 
 
 def _claim_or_exit(engine, json_output: bool) -> None:
@@ -1620,46 +1683,48 @@ def _claim_or_exit(engine, json_output: bool) -> None:
         sys.exit(0)
 
 
-def _claimed(agy_engine) -> bool:
-    """Whether the Antigravity engine got its lock; a busy one is reported
-    and skipped, so Claude switching keeps running."""
+def _claimed(side_engine) -> bool:
+    """Whether a side engine (Antigravity, Codex) got its lock; a busy one
+    is reported and skipped, so Claude switching keeps running."""
     from ccswap.autoswitch import ErrorEvent
 
     try:
-        agy_engine.claim()
+        side_engine.claim()
     except LockError as e:
-        agy_engine.on_event(ErrorEvent(message=str(e), transient=False))
+        side_engine.on_event(ErrorEvent(message=str(e), transient=False))
         return False
     return True
 
 
-def _run_agy_loop(agy_engine) -> None:
-    """The Antigravity loop in its thread (see :func:`_claimed`)."""
-    if _claimed(agy_engine):
-        agy_engine.run_loop()
+def _run_side_loop(side_engine) -> None:
+    """A side engine's loop in its thread (see :func:`_claimed`)."""
+    if _claimed(side_engine):
+        side_engine.run_loop()
 
 
-def _stop_agy_thread(agy_engine, agy_thread, json_output: bool = False) -> None:
-    """Stop the Antigravity loop and wait for its in-flight tick.
+def _stop_side_thread(
+    side_engine, side_thread, json_output: bool = False, label: str = "Antigravity"
+) -> None:
+    """Stop a side engine's loop and wait for its in-flight tick.
 
     A tick can be mid-way through `switch_to` moving the native login, or
-    holding the Antigravity lock for a `/usage` read. Exiting under it would
+    holding the provider lock for a `/usage` read. Exiting under it would
     kill that work at an arbitrary point, so shutdown waits for the tick to
     return. run_loop checks the stop flag before every tick, so the join ends
     as soon as the current tick does.
     """
-    if agy_thread is None:
+    if side_thread is None:
         return
-    agy_engine.stop()
-    agy_thread.join(timeout=_AGY_STOP_GRACE_S)
-    if agy_thread.is_alive():
+    side_engine.stop()
+    side_thread.join(timeout=_SIDE_STOP_GRACE_S)
+    if side_thread.is_alive():
         # A /usage read can take up to a minute; say so instead of looking hung.
-        note = dimmed("Waiting for the Antigravity check to finish. Ctrl-C again quits now.")
+        note = dimmed(f"Waiting for the {label} check to finish. Ctrl-C again quits now.")
         if json_output:
             print(note, file=sys.stderr, flush=True)
         else:
             _emit_line(note)
-        agy_thread.join()
+        side_thread.join()
 
 
 def _auto_command(argv: list[str]) -> None:
@@ -1699,6 +1764,7 @@ Examples:
   ccswap auto --once; echo $?       # single tick, outcome in exit code
   ccswap auto --dry-run             # log decisions, never actually switch
   ccswap auto --antigravity         # also switch the shared Antigravity login
+  ccswap auto --codex               # also switch Codex and alert on credit spend
   ccswap auto --install-service     # run at every login via launchd (macOS)
 
 Defaults live in settings.json in the backup root; flags override them.
@@ -1808,6 +1874,16 @@ Defaults live in settings.json in the backup root; flags override them.
         ),
     )
     parser.add_argument(
+        "--codex",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Also run Codex auto-switching, keep its usage readings fresh for "
+            "`ccswap codex check`, and alert when Codex spends credits "
+            "(default: autoswitch.codex, off)"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Evaluate and report, but never switch or write state",
@@ -1900,18 +1976,42 @@ Defaults live in settings.json in the backup root; flags override them.
                 dry_run=args.dry_run,
             )
 
+        codex_engine = None
+        if settings.codex_auto:
+            from ccswap.codex import CodexAccountSwitcher
+            from ccswap.codex_autoswitch import CodexAutoSwitchEngine
+
+            codex_engine = CodexAutoSwitchEngine(
+                CodexAccountSwitcher(debug=args.debug),
+                settings,
+                (lambda event: jsonl_emit(event, "codex"))
+                if args.json
+                else (lambda event: human_emit(event, "Codex: ")),
+                dry_run=args.dry_run,
+            )
+        # (engine, thread name, label) for each engine beside Claude's.
+        side_engines = [
+            (side, name, label)
+            for side, name, label in (
+                (agy_engine, "ccswap-agy-auto", "Antigravity"),
+                (codex_engine, "ccswap-codex-auto", "Codex"),
+            )
+            if side is not None
+        ]
+
         _claim_or_exit(engine, args.json)
         if args.once:
             outcome = engine.tick()
-            if agy_engine is not None and _claimed(agy_engine):
-                agy_engine.tick()  # the exit code stays Claude's outcome
+            for side, _name, _label in side_engines:
+                if _claimed(side):
+                    side.tick()  # the exit code stays Claude's outcome
             sys.exit(outcome.value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         def stop(*_) -> None:
             engine.stop()
-            if agy_engine is not None:
-                agy_engine.stop()
+            for side, _name, _label in side_engines:
+                side.stop()
 
         signal.signal(signal.SIGTERM, stop)
         if not args.json:
@@ -1921,23 +2021,28 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"every {settings.interval_seconds:.0f}s"
                     f"{_gate_banner(settings)}"
                     f"{', Antigravity on' if agy_engine is not None else ''}"
+                    f"{', Codex on' if codex_engine is not None else ''}"
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
-        agy_thread = None
-        if agy_engine is not None:
-            # Its own thread: an Antigravity usage read can hold the
-            # Antigravity lock for up to a minute and must not delay Claude.
+        side_threads = []
+        for side, name, label in side_engines:
+            # Its own thread: an Antigravity or Codex usage read can hold its
+            # provider lock for up to a minute and must not delay Claude.
             # Carry this invocation's quota direction into its output.
-            agy_thread = threading.Thread(
-                target=contextvars.copy_context().run, args=(_run_agy_loop, agy_engine),
-                name="ccswap-agy-auto", daemon=True,
+            thread = threading.Thread(
+                target=contextvars.copy_context().run, args=(_run_side_loop, side),
+                name=name, daemon=True,
             )
-            agy_thread.start()
+            thread.start()
+            side_threads.append((side, thread, label))
         try:
             code = engine.run_loop()
         finally:
-            _stop_agy_thread(agy_engine, agy_thread, args.json)
+            for side, thread, label in side_threads:
+                side.stop()  # stop every loop first so the waits overlap
+            for side, thread, label in side_threads:
+                _stop_side_thread(side, thread, args.json, label)
         sys.exit(code)
     except ClaudeSwitchError as e:
         if args.json:

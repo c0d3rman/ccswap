@@ -43,6 +43,7 @@ const btns = (text) => $$("button").filter((b) => b.textContent.trim() === text)
 const click = (el) => el.dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
 const open = (name) => click(tabBtn(name));
 const card = (title) => $$("section.card").find((c) => c.textContent.includes(title));
+const accountRow = (email) => $$(".acct").find((r) => r.querySelector(".em").textContent === email);
 const lastPost = () => posts[posts.length - 1];
 const tn = (b) => b.getAttribute("aria-label") || b.textContent.trim();
 const VIEWS = ["All", "Claude Code", "Codex", "Antigravity"];
@@ -67,51 +68,89 @@ test("clicking a strip logo switches view and marks only that tab sel", () => {
   open("Codex");
   assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["Codex"]);
   assert.ok($("#view").textContent.includes("c@example.com"));
-  assert.ok(card("Switch account"));
+  assert.ok(card("Accounts"));
   open("All");
   assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["All"]);
   assert.equal($$("#view .pcard").length, 3);
 });
 
-test("switch card only with strategies and more than one account", () => {
+test("only inactive accounts with switch capability are clickable", () => {
   boot();
   open("Claude Code");
-  assert.ok(card("Switch account"));
-  open("Antigravity"); // no strategies, one account
-  assert.ok(!card("Switch account"));
-  w.close();
+  assert.equal(accountRow("a@example.com").getAttribute("role"), null);
+  assert.equal(accountRow("b@example.com").getAttribute("role"), "button");
+  open("Antigravity"); // one active account
+  assert.equal($$(".acct[role=button]").length, 0);
   const p = payload();
-  p.providers[0].accounts.pop(); // strategies but a single account
+  p.providers[0].capabilities.switch = false;
   boot(p);
   open("Claude Code");
-  assert.ok(!card("Switch account"));
+  assert.equal($$(".acct[role=button]").length, 0);
 });
 
-test("switch card: default strategy, caption, rotate post", () => {
-  boot();
+test("one click switches immediately and keeps account rows in slot order", () => {
+  const p = payload();
+  p.providers[0].accounts.reverse();
+  boot(p);
   open("Claude Code");
-  const sel = () => $$("[role=radio]").filter((b) => b.classList.contains("sel")).map((b) => b.textContent);
-  assert.deepEqual(sel(), ["Consume first"]); // payload settings.strategy
-  assert.match(card("Switch account").textContent, /weekly limit resets soonest/);
-  click(btn("Best"));
-  assert.deepEqual(sel(), ["Best"]);
-  assert.match(card("Switch account").textContent, /most room left/);
-  click(btn("Switch", card("Switch account")));
-  assert.deepEqual(lastPost(), { action: "rotate", provider: "claude", strategy: "best" });
+  const names = () => $$(".acct .em").map((e) => e.textContent);
+  assert.deepEqual(names(), ["a@example.com", "b@example.com"]);
+  click(accountRow("b@example.com"));
+  assert.deepEqual(lastPost(), { action: "switch", provider: "claude", number: 2 });
+  assert.equal($(".acct.on .em").textContent, "b@example.com");
+  assert.ok($(".acct.on .spin1"));
+  assert.deepEqual(names(), ["a@example.com", "b@example.com"]);
+  for (const a of p.providers[0].accounts) a.active = a.number === 2;
+  w.ccswap.render(p);
+  assert.equal($(".acct.on .em").textContent, "b@example.com");
+  assert.equal($(".spin1"), null);
+  assert.deepEqual(names(), ["a@example.com", "b@example.com"]);
 });
 
-test("switch card falls back to the provider's first strategy when settings.strategy is unsupported", () => {
-  boot();
-  open("Codex"); // the fixture gives Codex best + next-available only, to reach the fallback
-  const sel = $$("[role=radio].sel").map((b) => b.textContent);
-  assert.deepEqual(sel, ["Best"]);
-  click(btn("Next available"));
-  click(btn("Switch", card("Switch account")));
-  assert.deepEqual(lastPost(), { action: "rotate", provider: "codex", strategy: "next-available" });
-  boot();
-  open("Codex");
-  click(btn("Switch", card("Switch account")));
-  assert.deepEqual(lastPost(), { action: "rotate", provider: "codex", strategy: "best" });
+test("a failed switch restores the previous active account", () => {
+  boot(payload(), { live: true });
+  open("Claude Code");
+  click(accountRow("b@example.com"));
+  assert.equal($(".acct.on .em").textContent, "b@example.com");
+  w.ccswap.reply({ ok: false, action: "switch", error: "Keychain locked" });
+  assert.equal($(".acct.on .em").textContent, "a@example.com");
+  assert.equal($(".spin1"), null);
+  assert.match($("#view").textContent, /Keychain locked/);
+});
+
+test("a manual hold offers Resume auto-switch in the overview and provider tab", () => {
+  const p = payload();
+  p.providers[0].autoSwitch.hold = 1;
+  boot(p);
+  click(btn("Resume auto-switch"));
+  assert.deepEqual(lastPost(), { action: "resumeAuto", provider: "claude" });
+  assert.deepEqual($$("#tabs button.sel").map(tn), ["All"]);
+  open("Claude Code");
+  assert.ok(btn("Resume auto-switch"));
+  p.providers[0].autoSwitch.hold = null;
+  w.ccswap.render(p);
+  assert.equal(btn("Resume auto-switch"), undefined);
+});
+
+test("providers without accounts stay hidden and a single provider keeps its tab strip", () => {
+  const p = payload();
+  p.providers[1].accounts = [];
+  p.providers[2].accounts = [];
+  boot(p);
+  assert.deepEqual($$("#tabs button").map(tn), ["All", "Claude Code"]);
+  assert.equal($$(".pcard").length, 1);
+  click($("#f-settings"));
+  assert.doesNotMatch($("#view").textContent, /Codex|Antigravity/);
+});
+
+test("weekly-only accounts leave the 5h column empty", () => {
+  const p = payload();
+  p.providers[0].accounts[0].windows.shift();
+  boot(p);
+  const columns = [...accountRow("a@example.com").querySelectorAll(".stat")];
+  assert.equal(columns.length, 2);
+  assert.equal(columns[0].textContent, "");
+  assert.equal(columns[1].querySelector(".pct").textContent, "30%");
 });
 
 test("+ Add menu: Current login, and token entry only where addToken", () => {
@@ -157,15 +196,15 @@ test("token form: Add disabled until token typed, email optional, posts addToken
   assert.deepEqual(lastPost(), { action: "addToken", provider: "claude", email: "n@example.com", token: "t2" });
 });
 
-test("Other accounts rows: Switch, Disable/Enable by capability, Remove always", () => {
+test("account rows switch on click, with Disable/Enable by capability and Remove always", () => {
   const p = payload();
   p.providers[0].accounts[1].disabled = true;
   boot(p);
   open("Claude Code"); // disable capable
-  const row = () => card("Other accounts").querySelector(".acctwrap");
+  const row = () => $$(".acctwrap")[1];
   const names = () => [...row().querySelectorAll("button")].map((b) => b.textContent);
-  assert.deepEqual(names(), ["Switch", "Enable", "Remove"]);
-  click(btn("Switch", row()));
+  assert.deepEqual(names(), ["Enable", "Remove"]);
+  click(row().querySelector(".acct"));
   assert.deepEqual(lastPost(), { action: "switch", provider: "claude", number: 2 });
   click(btn("Enable", row()));
   assert.deepEqual(lastPost(), { action: "toggleDisabled", provider: "claude", number: 2, disabled: false });
@@ -173,29 +212,30 @@ test("Other accounts rows: Switch, Disable/Enable by capability, Remove always",
   assert.deepEqual(lastPost(), { action: "remove", provider: "claude", number: 2 });
 
   open("Codex"); // not disable capable
-  assert.deepEqual(names(), ["Switch", "Remove"]);
+  assert.deepEqual(names(), ["Remove"]);
 });
 
-test("Codex switch needs a confirm click (restartAfterSwitch)", () => {
+test("Codex switches in one click and reports the session restart hint", () => {
   boot();
   open("Codex");
-  const row = () => card("Other accounts");
-  click(btn("Switch", row()));
-  assert.equal(posts.filter((m) => m.action === "switch").length, 0);
-  click(btn("Restart sessions? Confirm", row()));
+  click(accountRow("d@example.com"));
+  assert.equal(posts.filter((m) => m.action === "switch").length, 1);
   assert.deepEqual(lastPost(), { action: "switch", provider: "codex", number: 2 });
+  w.ccswap.reply({ ok: true, action: "switch", restart: true });
+  assert.match($("#view").textContent, /Restart running sessions/);
 });
 
-test("Active account card: Refresh credentials only claude, Disable by capability, Remove always", () => {
+test("active account tools: Refresh credentials only claude, Disable by capability, Remove always", () => {
   boot();
-  const names = () => [...card("Active account").querySelectorAll("button")].map((b) => b.textContent);
+  const row = () => $(".acct.on").closest(".acctwrap");
+  const names = () => [...row().querySelectorAll("button")].map((b) => b.textContent);
   open("Claude Code");
   assert.deepEqual(names(), ["Refresh credentials", "Disable", "Remove"]);
-  click(btn("Refresh credentials", card("Active account")));
+  click(btn("Refresh credentials", row()));
   assert.deepEqual(lastPost(), { action: "refreshCreds" });
-  click(btn("Disable", card("Active account")));
+  click(btn("Disable", row()));
   assert.deepEqual(lastPost(), { action: "toggleDisabled", provider: "claude", number: 1, disabled: true });
-  click(btn("Remove", card("Active account")));
+  click(btn("Remove", row()));
   assert.deepEqual(lastPost(), { action: "remove", provider: "claude", number: 1 });
   open("Codex");
   assert.deepEqual(names(), ["Remove"]);
@@ -299,35 +339,39 @@ test("strip: each provider's logo sits in a ring filled to its active account's 
 
 const frames = () => new Promise((r) => w.requestAnimationFrame(() => w.requestAnimationFrame(() => setTimeout(r, 0))));
 
-test("an action shows its busy label until the reply, and blocks other actions", async () => {
-  boot(payload(), { live: true });
+test("a switch shows its spinner until confirmed, and blocks other actions until the reply", async () => {
+  const p = payload();
+  boot(p, { live: true });
   open("Claude Code");
   const before = posts.length;
-  click(btn("Switch", card("Switch account")));
-  const busyBtn = $("button.busy");
-  assert.equal(busyBtn.textContent, "Switching…");
-  assert.equal(busyBtn.getAttribute("aria-busy"), "true");
+  click(accountRow("b@example.com"));
+  assert.equal($(".acct.wait .spin1").getAttribute("aria-label"), "Switching");
   assert.ok(btns("Remove").every((b) => b.disabled), "other actions wait");
   assert.equal(posts.length, before, "posted only after the busy frame is drawn");
   await frames();
-  assert.equal(lastPost().action, "rotate");
+  assert.equal(lastPost().action, "switch");
   click(btns("Remove")[0]); // ignored while busy
-  assert.equal(lastPost().action, "rotate");
-  w.ccswap.reply({ ok: true, action: "rotate" });
-  assert.equal($("button.busy"), null);
+  assert.equal(lastPost().action, "switch");
+  w.ccswap.reply({ ok: true, action: "switch" });
+  assert.ok($(".spin1"), "wait for the refreshed active account");
   assert.ok(btns("Remove").every((b) => !b.disabled));
+  for (const a of p.providers[0].accounts) a.active = a.number === 2;
+  w.ccswap.render(p);
+  assert.equal($(".spin1"), null);
 });
 
 test("a busy refusal for another message keeps the running action's spinner", async () => {
   boot(payload(), { live: true });
   open("Claude Code");
-  click(btn("Switch", card("Switch account")));
+  click(accountRow("b@example.com"));
   await frames();
   w.ccswap.reply({ ok: false, action: "toggleName", busy: true, error: "Another action is still running" });
-  assert.equal($("button.busy").textContent, "Switching…");
+  assert.ok($(".acct.wait .spin1"));
+  assert.ok(btns("Remove").every((b) => b.disabled));
   assert.match($("#view").textContent, /still running/);
-  w.ccswap.reply({ ok: true, action: "rotate" });
-  assert.equal($("button.busy"), null);
+  w.ccswap.reply({ ok: false, action: "switch", cancelled: true });
+  assert.equal($(".spin1"), null);
+  assert.ok(btns("Remove").every((b) => !b.disabled));
 });
 
 test("+ Add shows Adding… while the current login is saved", async () => {
@@ -490,11 +534,14 @@ test("use plan: a line per account, worded like ccswap list, nothing without one
   assert.doesNotMatch($("#view").textContent, /Use now|Later|null|undefined/);
 });
 
-test("the overview card shows the active account's use plan", () => {
+test("the overview shows both quota columns for every account", () => {
   const p = payload();
   p.providers[0].accounts[0].usePlan = { state: "use-now", until: null, unusedPct: null, why: "7d resets soonest" };
   boot(p);
-  assert.match($$(".pcard")[0].textContent, /Use now · 7d resets soonest/);
+  const rows = [...$(".pcard").querySelectorAll(".acct")];
+  assert.deepEqual(rows.map((r) => [...r.querySelectorAll(".stat .pct")].map((s) => s.textContent)),
+    [["12%", "30%"], ["40%", "50%"]]);
+  assert.ok(rows.every((r) => r.querySelectorAll(".stat .rs").length === 2));
 });
 
 test("the binding window is marked", () => {
@@ -505,10 +552,11 @@ test("the binding window is marked", () => {
   assert.equal($$(".win small").filter((s) => s.textContent === "binding").length, 1);
 });
 
-test("the active account's main window is marked when it binds", () => {
+test("the active account's main window identifies its account", () => {
   const p = payload();
   p.providers[0].accounts[0].usage = Object.assign({}, p.providers[0].accounts[0].usage, { binding: "5h" });
   boot(p);
   open("Claude Code");
-  assert.equal($$(".hero .name small").filter((s) => s.textContent.trim() === "binding").length, 1);
+  assert.equal($(".hero .name").textContent, "Session");
+  assert.equal($(".hero .sub").textContent, "a@example.com");
 });
