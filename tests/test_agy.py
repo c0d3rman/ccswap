@@ -116,6 +116,30 @@ def test_add_decodes_go_keyring_value_without_changing_native_login(provider):
     assert macos_keychain.get_password("gemini", "antigravity") == encoded
 
 
+def test_unified_keychain_item_wins_over_stale_legacy_item(provider):
+    # agy 1.5.30+: the live login moves to "antigravity-unified" and the old
+    # item stays behind without id_token_email (issue #106).
+    stale = {"auth_method": "consumer", "token": auth()["token"], "writer_id": "synthetic"}
+    macos_keychain.set_password("gemini", "antigravity", json.dumps(stale))
+    macos_keychain.set_password("gemini", "antigravity-unified", json.dumps(auth(unified=True)))
+    provider.add_account()
+    macos_keychain.set_password("gemini", "antigravity-unified", json.dumps(auth("two@example.com")))
+    provider.add_account()
+
+    provider.switch_to("1")
+
+    assert json.loads(macos_keychain.get_password("gemini", "antigravity-unified")) == auth(unified=True)
+    assert json.loads(macos_keychain.get_password("gemini", "antigravity")) == stale
+    assert provider.status()["activeAccountNumber"] == 1
+
+
+def test_switch_without_unified_item_writes_legacy_item(provider):
+    two_accounts(provider)
+    provider.switch_to("1")
+    assert read_native() == auth()
+    assert macos_keychain.get_password("gemini", "antigravity-unified") is None
+
+
 @pytest.mark.parametrize("encoded", [
     "go-keyring-base64:not-base64!",
     "go-keyring-base64:/w==",
@@ -2108,6 +2132,120 @@ def test_agy_auto_pick_old_exhausted_reading_still_rejects(provider):
              "error": None, "recovery": None},
         )
     assert provider.auto_pick_account(threshold=90.0, reserve_5h=0.0, reserve_7d=0.0, record_lease=False) is None
+
+
+def _seed_weekly(provider, number: str, weekly_pct: float, weekly_reset: float,
+                 five_hour_pct: float = 5.0) -> None:
+    from datetime import datetime, timezone
+
+    def iso(ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    now = time.time()
+    provider._write(
+        provider.backup_dir / f"usage-{number}.json",
+        {
+            "lastGood": {"scoped": [
+                {"group": "Gemini Models", "window": "weekly", "pct": weekly_pct,
+                 "name": "Gemini Models · weekly", "bucket_id": "gemini-weekly",
+                 "bucket_name": "Weekly Limit Remaining", "resets_at": iso(weekly_reset)},
+                {"group": "Gemini Models", "window": "5h", "pct": five_hour_pct,
+                 "name": "Gemini Models · 5h", "bucket_id": "gemini-5h",
+                 "bucket_name": "Five Hour Limit Remaining", "resets_at": iso(now + 3 * 3600)},
+            ]},
+            "fetchedAt": now, "attemptedAt": now, "error": None, "recovery": None,
+        },
+    )
+
+
+def test_agy_auto_pick_consume_first_drains_the_most_used_account(provider):
+    two_accounts(provider)
+    # Weekly resets four minutes apart: the same hour, so a tie on reset.
+    base = (time.time() // 3600 + 100) * 3600
+    _seed_weekly(provider, "1", 35.0, base + 240)
+    _seed_weekly(provider, "2", 32.0, base)
+    best = provider.auto_pick_account(threshold=90.0, record_lease=False)
+    assert best is not None and best[0] == "2"  # default spreads to the least used
+    drain = provider.auto_pick_account(threshold=90.0, record_lease=False, strategy="consume-first")
+    assert drain is not None and drain[0] == "1"
+
+
+def test_agy_auto_pick_waits_for_poll_before_using_ceiling(provider, monkeypatch):
+    from threading import Event
+
+    two_accounts(provider)
+    _seed_weekly(provider, "1", 93.0, time.time() + 86400)
+    polling, observed = Event(), Event()
+    read = provider.read_cached_accounts
+    usage = agy.spawn.run
+
+    def poll(argv, **kwargs):
+        polling.set()
+        assert observed.wait(5)
+        return usage(argv, **kwargs)
+
+    def read_during_poll():
+        data, caches = read()
+        if caches["2"]["recovery"]:
+            observed.set()
+        return data, caches
+
+    monkeypatch.setattr(agy.spawn, "run", poll)
+    monkeypatch.setattr(provider, "read_cached_accounts", read_during_poll)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        refresh = pool.submit(provider.accounts_snapshot, fetch={"2"})
+        assert polling.wait(5)
+        picked = provider.auto_pick_account(threshold=90, hard_ceiling=98, strategy="consume-first")
+        refresh.result(timeout=5)
+    assert picked is not None and picked[0] == "2"
+
+
+def test_agy_auto_pick_still_excludes_unresolved_refresh(provider, tmp_path):
+    two_accounts(provider)
+    reset = time.time() + 86400
+    _seed_weekly(provider, "1", 93.0, reset)
+    _seed_weekly(provider, "2", 53.0, reset)
+    cache = provider._usage_cache("2")
+    cache["recovery"] = {"kind": "refresh-persistence", "path": str(tmp_path / "pending")}
+    provider._write(provider.backup_dir / "usage-2.json", cache)
+
+    assert provider.auto_pick_account(threshold=90, strategy="consume-first") is None
+    assert provider._usage_cache("2")["recovery"] == cache["recovery"]
+
+
+def test_agy_auto_pick_consume_first_prefers_soonest_weekly_reset(provider):
+    two_accounts(provider)
+    base = (time.time() // 3600 + 10) * 3600
+    _seed_weekly(provider, "1", 60.0, base + 3 * 86400)
+    _seed_weekly(provider, "2", 10.0, base)
+    picked = provider.auto_pick_account(threshold=90.0, record_lease=False, strategy="consume-first")
+    assert picked is not None and picked[0] == "2"
+
+
+def test_agy_auto_pick_consume_first_keeps_bursts_on_one_account(provider):
+    two_accounts(provider)
+    base = (time.time() // 3600 + 100) * 3600
+    _seed_weekly(provider, "1", 50.0, base)
+    _seed_weekly(provider, "2", 20.0, base)
+    picks = [
+        provider.auto_pick_account(threshold=90.0, record_lease=True, strategy="consume-first")
+        for _ in range(3)
+    ]
+    assert [p[0] for p in picks] == ["1", "1", "1"]
+    assert [p[2] for p in picks] == [0, 1, 2]  # leases still counted
+
+
+def test_agy_auto_pick_consume_first_moves_on_at_the_threshold(provider):
+    two_accounts(provider)
+    base = (time.time() // 3600 + 100) * 3600
+    _seed_weekly(provider, "1", 91.0, base)
+    _seed_weekly(provider, "2", 20.0, base)
+    picked = provider.auto_pick_account(threshold=90.0, record_lease=False, strategy="consume-first")
+    assert picked is not None and picked[0] == "2"
+    # A 5h window at its gate also moves the pick, even on the more-used account.
+    _seed_weekly(provider, "1", 50.0, base, five_hour_pct=95.0)
+    picked = provider.auto_pick_account(threshold=90.0, record_lease=False, strategy="consume-first")
+    assert picked is not None and picked[0] == "2"
 
 
 def test_agy_stage_session_dir_isolates_token_and_symlinks_t3_state(provider, tmp_path):

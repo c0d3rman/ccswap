@@ -9,14 +9,20 @@ a row and press `?` to read the same help; Esc closes it without activating the 
 
 ## Menu bar (macOS)
 
-Needs the `menubar` extra (macOS only):
+To install the `yoni` branch, run these commands from the repository root on macOS.
 
 ```bash
-uv tool install 'ccswap[menubar]'   # or: pipx install 'ccswap[menubar]'
+uv tool install --force --reinstall --python 3.14 ".[menubar]"
 ccswap menubar
 ```
 
-Shows every account's 5h / 7d / spend usage and switches with a click (specific / rotate / best / next-available), plus the TUI's add / disable-enable / remove / refresh actions. Enable *Settings → Auto-switch accounts* to run the same engine as [`ccswap auto`](auto-switching.md) in the background; it shares the `autoswitch.*` settings, so the menu bar and CLI stay in sync. Off until you turn it on.
+**All** lists accounts in slot order with percentages and reset times. Click an inactive account to switch immediately. The spinner stays until the next reading confirms the switch. A failed switch restores the previous selection.
+
+Click a provider heading or tab for usage details, use plans and **+ Add**. Hover over an account to see its actions. OpenCode picks an account per run, so its ring shows the account with the most room. Providers without accounts are hidden. To hide specific providers, set `menubar.hiddenProviders` to their comma-separated IDs.
+
+Enable **Auto-switch** on a provider tab to use the same engine and settings as [`ccswap auto`](auto-switching.md). It keeps a manual selection until the threshold is reached. Click **Resume auto-switch** to release it sooner.
+
+**Settings → General → Background** picks the translucent macOS material (the default) or the solid graphite look. You can also set a solid background with `ccswap config set menubar.background solid`.
 
 The icon is owned by a small wrapper bundle, `/Applications/ccswap Menubar.app`, that `ccswap menubar` builds (and refreshes after upgrades) on every start before hopping into it. That gives the process the bundle identifier `com.ccswap.menubar`, which is what menu bar managers (Dimble, Ice, Bartender, SaneBar) key on to list, hide and order an icon; a bare Python process has none and is invisible to them. It has to be `/Applications`: macOS resolves a status item's owner from the app's location, and for an app anywhere else the item's identity is nil, so the first time a manager hides anything the icon goes down with it. If `/Applications` is not writable the bundle lands in the data directory and you get a one-line warning. Set `CCSWAP_NO_BUNDLE=1` to run in the plain interpreter instead.
 

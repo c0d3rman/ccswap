@@ -79,13 +79,15 @@ _TITLES = {
     "spend-increase": "Extra usage spend increased",
     "codex-credits-spent": "Credits spent",
     "codex-credit-override": "Credit guard overridden",
+    "burn-switch": "Switched default model",
 }
 
 _PROVIDER_NAMES = {
     "claude": "Claude Code",
     "codex": "Codex",
     "agy": "Antigravity",
-    "opencode-ultra": "OpenCode Ultra",
+    "opencode-ultra": "OpenCode",
+    "burn": "Burn Router",
 }
 
 

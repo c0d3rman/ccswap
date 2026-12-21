@@ -42,11 +42,10 @@ const btn = (text, root = doc) => [...root.querySelectorAll("button")].find((b) 
 const btns = (text) => $$("button").filter((b) => b.textContent.trim() === text);
 const click = (el) => el.dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
 const open = (name) => click(tabBtn(name));
-const card = (title) => $$("section.card").find((c) => c.textContent.includes(title));
 const accountRow = (email) => $$(".acct").find((r) => r.querySelector(".em").textContent === email);
 const lastPost = () => posts[posts.length - 1];
 const tn = (b) => b.getAttribute("aria-label") || b.textContent.trim();
-const VIEWS = ["All", "Claude Code", "Codex", "Antigravity"];
+const VIEWS = ["All", "Claude Code", "Codex", "Antigravity", "OpenCode"];
 
 test("boot posts ready", () => {
   boot();
@@ -68,10 +67,10 @@ test("clicking a strip logo switches view and marks only that tab sel", () => {
   open("Codex");
   assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["Codex"]);
   assert.ok($("#view").textContent.includes("c@example.com"));
-  assert.ok(card("Accounts"));
+  assert.ok($(".card.accounts"));
   open("All");
   assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["All"]);
-  assert.equal($$("#view .pcard").length, 3);
+  assert.equal($$("#view .pcard").length, 4);
 });
 
 test("only inactive accounts with switch capability are clickable", () => {
@@ -107,6 +106,20 @@ test("one click switches immediately and keeps account rows in slot order", () =
   assert.deepEqual(names(), ["a@example.com", "b@example.com"]);
 });
 
+test("a refresh between pointer down and release preserves the switch target", () => {
+  const p = payload();
+  boot(p);
+  const row = accountRow("b@example.com");
+  row.dispatchEvent(new w.Event("pointerdown", { bubbles: true }));
+  p.providers[0].accounts[1].windows[0].pct = 51;
+  w.ccswap.render(p);
+  assert.equal(accountRow("b@example.com"), row);
+  row.dispatchEvent(new w.Event("pointerup", { bubbles: true }));
+  click(row);
+  assert.deepEqual(lastPost(), { action: "switch", provider: "claude", number: 2 });
+  assert.equal(accountRow("b@example.com").querySelector(".stat .pct").textContent, "51%");
+});
+
 test("a failed switch restores the previous active account", () => {
   boot(payload(), { live: true });
   open("Claude Code");
@@ -134,13 +147,12 @@ test("a manual hold offers Resume auto-switch in the overview and provider tab",
 
 test("providers without accounts stay hidden and a single provider keeps its tab strip", () => {
   const p = payload();
-  p.providers[1].accounts = [];
-  p.providers[2].accounts = [];
+  for (const provider of p.providers.slice(1)) provider.accounts = [];
   boot(p);
   assert.deepEqual($$("#tabs button").map(tn), ["All", "Claude Code"]);
   assert.equal($$(".pcard").length, 1);
   click($("#f-settings"));
-  assert.doesNotMatch($("#view").textContent, /Codex|Antigravity/);
+  assert.doesNotMatch($("#view").textContent, /Codex|Antigravity|OpenCode/);
 });
 
 test("weekly-only accounts leave the 5h column empty", () => {
@@ -310,7 +322,7 @@ test("settings gear is sel while Settings is open; second click returns to All",
   click(gear);
   assert.ok(!gear.classList.contains("sel"));
   assert.deepEqual($$("#tabs button.sel").map((b) => tn(b)), ["All"]);
-  assert.equal($$("#view .pcard").length, 3);
+  assert.equal($$("#view .pcard").length, 4);
 });
 
 test("strip: each provider's logo sits in a ring filled to its active account's tightest window", () => {
@@ -318,8 +330,11 @@ test("strip: each provider's logo sits in a ring filled to its active account's 
   boot(p);
   for (const prov of p.providers) {
     const b = tabBtn(prov.label);
+    // the active account; a provider that picks per run (OpenCode) uses the account with the most room
     const active = prov.accounts.find((a) => a.active);
-    const pcts = (active ? active.windows : []).filter((w) => !w.scope && typeof w.pct === "number").map((w) => w.pct);
+    const pool = !prov.capabilities.switch && prov.accounts.map((a) => Math.max(...a.windows.map((w) => w.pct)));
+    const pcts = pool ? [Math.min(...pool)]
+      : (active ? active.windows : []).filter((w) => !w.scope && typeof w.pct === "number").map((w) => w.pct);
     const top = pcts.length ? Math.max(...pcts) : 0;
     assert.ok(b.querySelector(".tring img"), `${prov.id} logo inside the ring`);
     const arc = b.querySelector(".tring .a");
@@ -327,7 +342,7 @@ test("strip: each provider's logo sits in a ring filled to its active account's 
       assert.equal(arc.getAttribute("stroke-dasharray"), `${Math.max(Math.min(top, 100), 2)} 100`, prov.id);
       const lvl = top >= 90 ? "bad" : top >= 70 ? "warn" : "ok";
       assert.ok(b.querySelector(".tring").classList.contains(lvl), `${prov.id} is ${lvl}`);
-      assert.match(b.title, new RegExp(`${prov.label} (5-hour|weekly) limit: ${Math.round(top)}%$`));
+      assert.match(b.title, new RegExp(`${prov.label} (5-hour|weekly|30-day) limit: ${Math.round(top)}%$`));
     } else {
       assert.equal(arc, null, `${prov.id} draws no arc at 0%`);
     }
@@ -396,7 +411,7 @@ test("refresh spins and the footer says Checking… while any provider is fetchi
   const q = payload();
   q.providers.forEach((x) => { x.refreshing = false; });
   w.ccswap.render(q);
-  assert.match($("#checked").textContent, /^(Checked|Not checked)/);
+  assert.match($("#checked").textContent, /^(Updated just now|Not checked)/);
   assert.ok(!$("#f-refresh").classList.contains("spin"));
 });
 
@@ -433,7 +448,7 @@ test("remaining quota reverses fills while the tightest window still carries its
   assert.ok(ring.classList.contains("bad"));
   assert.equal(ring.querySelector(".a").getAttribute("stroke-dasharray"), "5 100");
   open("Claude Code");
-  assert.match($(".hero .pct").textContent, /5% left/);
+  assert.match($(".usage .win.bad .l").textContent, /5% left/);
   assert.equal($(".win.unknown .bar i").style.width, "0%");
   click($("#f-settings"));
   click(btn("Count up"));
@@ -498,9 +513,10 @@ test("label toggles change only the suffix on quotas, gauges and switch points",
       assert.equal(tabBtn("Claude Code").title, "Claude Code 5-hour limit: " + expected);
       assert.equal(tabBtn("Claude Code").querySelector(".a").getAttribute("stroke-dasharray"), pct + " 100");
       open("Claude Code");
-      assert.equal($(".hero .pct").textContent, expected);
-      assert.equal($(".hero .bar i").style.width, pct + "%");
-      assert.ok($(".win .l").textContent.endsWith((left ? 70 : 30) + "%" + suffix));
+      const session = $(".usage .win");
+      assert.ok(session.querySelector(".l").textContent.endsWith(expected), "Session window first");
+      assert.equal(session.querySelector(".bar i").style.width, pct + "%");
+      assert.ok($$(".usage .win")[1].querySelector(".l").textContent.endsWith((left ? 70 : 30) + "%" + suffix));
       assert.equal(btn("Used"), undefined);
       click($("#f-settings"));
       const threshold = (left ? 10 : 90) + "%" + suffix;
@@ -534,6 +550,15 @@ test("use plan: a line per account, worded like ccswap list, nothing without one
   assert.doesNotMatch($("#view").textContent, /Use now|Later|null|undefined/);
 });
 
+test("the provider tab shows the active account's use plan; the overview row stays one glance", () => {
+  const p = payload();
+  p.providers[0].accounts[0].usePlan = { state: "use-now", until: null, unusedPct: null, why: "7d resets soonest" };
+  boot(p);
+  assert.doesNotMatch($$(".pcard")[0].textContent, /Use now/);
+  open("Claude Code");
+  assert.match($("#view").textContent, /Use now · 7d resets soonest/);
+});
+
 test("the overview shows both quota columns for every account", () => {
   const p = payload();
   p.providers[0].accounts[0].usePlan = { state: "use-now", until: null, unusedPct: null, why: "7d resets soonest" };
@@ -544,6 +569,24 @@ test("the overview shows both quota columns for every account", () => {
   assert.ok(rows.every((r) => r.querySelectorAll(".stat .rs").length === 2));
 });
 
+test("the provider heading opens its tab without switching accounts", () => {
+  boot();
+  click($(".pcard .head .go"));
+  assert.deepEqual($$("#tabs button.sel").map(tn), ["Claude Code"]);
+  assert.equal(lastPost().action, "ready");
+});
+
+test("background setting: translucent by default, solid on request, posts setBackground", () => {
+  boot();
+  assert.equal(doc.documentElement.dataset.bg, "translucent");
+  click($("#f-settings"));
+  click(btn("Solid"));
+  assert.deepEqual(lastPost(), { action: "setBackground", value: "solid" });
+  const p = payload(); p.settings.background = "solid";
+  w.ccswap.render(p);
+  assert.equal(doc.documentElement.dataset.bg, "solid");
+});
+
 test("the binding window is marked", () => {
   const p = payload();
   p.providers[0].accounts[0].usage = Object.assign({}, p.providers[0].accounts[0].usage, { binding: "7d" });
@@ -552,11 +595,68 @@ test("the binding window is marked", () => {
   assert.equal($$(".win small").filter((s) => s.textContent === "binding").length, 1);
 });
 
-test("the active account's main window identifies its account", () => {
+test("the active account's main window is marked when it binds", () => {
   const p = payload();
   p.providers[0].accounts[0].usage = Object.assign({}, p.providers[0].accounts[0].usage, { binding: "5h" });
   boot(p);
   open("Claude Code");
-  assert.equal($(".hero .name").textContent, "Session");
-  assert.equal($(".hero .sub").textContent, "a@example.com");
+  assert.equal($$(".usage .win .n small").filter((s) => s.textContent.trim() === "binding").length, 1);
+});
+
+test("OpenCode: logo, 30-day bars, terminal sign-in hint and logo-only title choices", () => {
+  boot();
+  const oc = $$("#view .pcard").find((c) => c.textContent.includes("OpenCode"));
+  assert.ok(oc.querySelector('img[data-p="opencode-ultra"]'), "logo, not the fallback dot");
+  assert.deepEqual([...oc.querySelectorAll(".stat .pct")].map((s) => s.textContent), ["42%", "7%"]);
+  open("OpenCode");
+  assert.match($(".idcard").textContent, /2 accounts · picks one per run/);
+  assert.match($(".idcard .ring").textContent, /7%30d/, "the ring shows the account with the most room");
+  assert.deepEqual($$(".accounts .rs b").map((s) => s.textContent), ["30d", "30d"]);
+  assert.ok($(".secthead + section.card.accounts"));
+  click(btn("+ Add"));
+  assert.match($(".menu.hint").textContent, /ccswap opencode-ultra login/);
+  assert.equal(btn("Current login"), undefined);
+  click($("#f-settings"));
+  const show = $$(".seg.full")[0];
+  assert.deepEqual([...show.querySelectorAll("button")].map((b) => tn(b)), ["Auto", "Claude Code", "Codex", "Antigravity", "OpenCode"]);
+  assert.ok([...show.querySelectorAll("button")].slice(1).every((b) => b.textContent.trim() === "" && b.querySelector("img")));
+});
+
+test("macOS Reduce transparency forces the solid background", () => {
+  const p = payload();
+  p.reduceTransparency = true;
+  boot(p);
+  assert.equal(doc.documentElement.dataset.bg, "solid");
+});
+
+test("footer says how long ago usage was checked; the exact time is the tooltip", () => {
+  const p = payload();
+  p.lastCheckedAt = Date.now() / 1000 - 5 * 60;
+  boot(p);
+  assert.equal($("#checked").textContent, "Updated 5 min ago");
+  assert.match($("#checked").title, /^Last checked \d\d:\d\d$/);
+  p.lastCheckedAt = Date.now() / 1000 - 90 * 60;
+  w.ccswap.render(p);
+  assert.equal($("#checked").textContent, "Updated 1h 30m ago");
+});
+
+test("OpenCode accounts show their 30-day spend, with the learned cap when there is one", () => {
+  const p = payload();
+  const [a, b] = p.providers[3].accounts;
+  a.usage = { spend: { used: 76.5, limit: 180, pct: 42.5, currency: "USD" } };
+  b.usage = { spend: { used: 12, limit: null, pct: null, currency: "USD" } };
+  boot(p);
+  open("OpenCode");
+  const text = $("#view").textContent;
+  assert.match(text, /\$76\.50 of \$180\.00 in 30 days/);
+  assert.match(text, /\$12\.00 in 30 days/);
+  open("Claude Code");
+  assert.doesNotMatch($("#view").textContent, /in 30 days/);
+});
+
+test("switch history reads as account change and time", () => {
+  boot();
+  click($("#f-settings"));
+  const line = $(".logline");
+  assert.deepEqual([...line.children].map((c) => c.textContent), ["#3 → #1", "2026-06-27 02:06"]);
 });
