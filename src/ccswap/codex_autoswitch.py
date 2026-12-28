@@ -22,6 +22,7 @@ from ccswap import oauth
 from ccswap.autoswitch import (
     AllExhaustedEvent,
     AutoSwitchEvent,
+    DaemonReloadEvent,
     ErrorEvent,
     NoSwitchEvent,
     PollEvent,
@@ -211,7 +212,32 @@ class CodexAutoSwitchEngine:
             self._emit(event)
 
     def _decision_usage(self, account) -> dict | None:
-        return account.usage.last_good if account.usage.sentinel is None else None
+        # A failed fetch keeps the last good numbers for display, however old.
+        value = account.usage.decision_value()
+        return value if isinstance(value, dict) else None
+
+    def _stale_over_line(
+        self, account, now: float, gates: dict[str, float]
+    ) -> dict | None:
+        """The active Codex account's outdated reading, if it still says to leave.
+
+        Usage only rises until a window resets, so an old reading at a switch
+        line stays true until then. Below the line it proves nothing. Each
+        window is judged by its own reset and dropped once that has passed or
+        if it is unknown: a 5h reset doesn't free up a spent weekly window.
+        """
+        usage = account.usage.last_good
+        if (self.PROVIDER != "codex" or account.usage.sentinel is not None
+                or not isinstance(usage, dict)):
+            return None
+        live = {}
+        for key in ("five_hour", "weekly"):
+            window = usage.get(key)
+            reset = parse_reset_ts(window.get("resets_at")) if isinstance(window, dict) else None
+            if reset is not None and reset > now:
+                live[key] = window
+        pct = self._binding_pct(live, now, gates)
+        return live if pct is not None and pct >= self.settings.threshold else None
 
     def _binding_pct(
         self, usage: dict | None, now: float, gates: dict[str, float] | None = None
@@ -252,8 +278,8 @@ class CodexAutoSwitchEngine:
             return None
         return datetime.fromtimestamp(earliest, tz=timezone.utc).isoformat().replace("+00:00", "Z")
 
-    def _restart_hint(self) -> str:
-        return _codex_restart_hint()
+    def _restart_hint(self, daemon: str | None = None) -> str:
+        return _codex_restart_hint(daemon)
 
     def _poll_windows(self, usage: dict | None, now: float) -> dict[str, float]:
         del usage, now
@@ -264,6 +290,7 @@ class CodexAutoSwitchEngine:
         try:
             outcome = self._tick()
             self._warm()
+            self._retry_daemon_reload()
             return outcome
         except Exception as exc:
             self._emit(ErrorEvent(message=f"{type(exc).__name__}: {exc}"))
@@ -307,6 +334,9 @@ class CodexAutoSwitchEngine:
             number: self._decision_usage(account)
             for number, account in accounts.items()
         }
+        overrides = _codex_gates(self.settings, self.PROVIDER)
+        if usage[current] is None:
+            usage[current] = self._stale_over_line(accounts[current], now, overrides)
         headroom = {
             number: (100.0 - pct)
             if (pct := self._binding_pct(value, now)) is not None
@@ -350,7 +380,6 @@ class CodexAutoSwitchEngine:
                 )
             )
             return TickOutcome.NO_ACTION
-        overrides = _codex_gates(self.settings, self.PROVIDER)
         policy = {
             number: self._binding_pct(value, now, overrides)
             for number, value in usage.items()
@@ -484,7 +513,10 @@ class CodexAutoSwitchEngine:
             if trigger in ("proactive", "consume-first") and self._in_cooldown(state):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
-            result = self.switcher.switch_to(target, json_output=True)
+            # Codex's background server is reloaded after the lock is
+            # released: that can take a while, and other engines share it.
+            kwargs = {"reload_daemon": False} if self.PROVIDER == "codex" else {}
+            result = self.switcher.switch_to(target, json_output=True, **kwargs)
             if not result.get("switched"):
                 self._emit(NoSwitchEvent(reason="already-active"))
                 return TickOutcome.NO_ACTION
@@ -493,15 +525,38 @@ class CodexAutoSwitchEngine:
             state["lastSwitchTo"] = target
             atomic_write_json(self.state_path, state)
 
+        daemon = result.get("daemon")
+        if self.PROVIDER == "codex":
+            daemon = self._reload_daemon()
         self._emit(
             SwitchEvent(
                 trigger=trigger,
                 from_ref=result.get("from"),
                 to_ref=result.get("to"),
-                warnings=[self._restart_hint()],
+                warnings=[self._restart_hint(daemon)],
             )
         )
         return TickOutcome.SWITCHED
+
+    def _reload_daemon(self) -> str:
+        """Reload Codex's background server for the login just written."""
+        from ccswap.codex_daemon import reload_after_switch
+
+        return reload_after_switch(self.switcher.codex_home, self.switcher.backup_dir)
+
+    def _retry_daemon_reload(self) -> None:
+        """Finish a reload an earlier switch skipped, once Codex is idle."""
+        if self.PROVIDER != "codex" or self.dry_run or self._stop.is_set():
+            return
+        codex_home = getattr(self.switcher, "codex_home", None)
+        if codex_home is None:
+            return
+        from ccswap.codex_daemon import retry_pending
+
+        outcome = retry_pending(codex_home, self.switcher.backup_dir)
+        if outcome is None:
+            return
+        self._emit(DaemonReloadEvent(outcome=outcome, message=_codex_restart_hint(outcome)))
 
     def stop(self) -> None:
         self._stop.set()

@@ -1537,7 +1537,8 @@ def _codex_command(argv: list[str]) -> None:
         help="Switch Codex accounts when the active quota nears its limit",
         description=(
             "Watch Codex subscription usage and select a better saved account. "
-            "A running Codex session must be restarted after a switch."
+            "A Codex session already running must be restarted after a switch; "
+            "Codex's background server is restarted when none is running."
         ),
     )
     auto.add_argument("--once", action="store_true", help="Evaluate once and exit")
@@ -3152,6 +3153,61 @@ def main() -> None:
     return _main(argv)
 
 
+# Commands that finish a pending Codex reload themselves (switch, the auto
+# engines, the TUI), or that run often enough (hooks) to stay lean.
+_NO_CODEX_RELOAD_RETRY = frozenset(
+    {"auto", "guard", "hub", "tui", "--tui", "watch", "--watch", "--no-mouse"}
+)
+
+
+def _finish_pending_codex_reload(argv: list[str]) -> None:
+    """Restart Codex's background server if an earlier switch had to skip it
+    (a Codex session was running) and no session is left now.
+
+    Any command does this, so the restart isn't left to ``codex auto`` or the
+    menu bar. Costs one file check when nothing is pending; never raises. The
+    retry runs in a detached process: its scans and restart can take ~45s,
+    longer than the mod and Raycast wait for ``list --json``.
+    """
+    try:
+        head = argv[:2]
+        if not argv or argv[0] in _NO_CODEX_RELOAD_RETRY or head in (
+            ["codex", "switch"], ["codex", "auto"],
+        ):
+            return  # bare `ccswap` opens the TUI, which retries on its own
+        from ccswap.codex_daemon import PENDING_FILENAME
+
+        backup = paths.get_backup_root()
+        if not (backup / PENDING_FILENAME).exists():
+            return
+        _spawn_codex_reload_retry()
+    except Exception:
+        pass  # a convenience; never block the command on it
+
+
+def _spawn_codex_reload_retry() -> None:
+    import subprocess
+
+    if sys.platform == "win32":
+        return  # sessions_running can't tell sessions apart there, so no restart
+    subprocess.Popen(
+        # -P: never import from the user's cwd (a stray json.py would run)
+        [sys.executable, "-P", "-c",
+         "from ccswap.cli import _retry_codex_reload; _retry_codex_reload()"],
+        cwd=paths.get_backup_root(),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,  # outlives this command and its terminal
+    )
+
+
+def _retry_codex_reload() -> None:
+    """Entry point of the detached retry process."""
+    from ccswap.codex import get_codex_home
+    from ccswap.codex_daemon import retry_pending
+
+    retry_pending(get_codex_home(), paths.get_backup_root())
+
+
 def _main(argv: list[str]) -> None:
     # Claude Code's statusLine command: local reads only, so it runs before
     # TLS setup, theme probing, and anything else that could print or block.
@@ -3177,6 +3233,7 @@ def _main(argv: list[str]) -> None:
 
     telemetry.ask_in_terminal(paths.get_backup_root(), argv)
     telemetry.track_command(paths.get_backup_root(), argv)
+    _finish_pending_codex_reload(argv)
 
     # `ccswap claude <verb>` is the explicit spelling of the bare Claude
     # commands; `list` is pinned to Claude since bare `list` covers every provider.

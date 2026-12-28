@@ -20,7 +20,9 @@ ccswap menubar
 
 Click a provider heading or tab for usage details, use plans and **+ Add**. Hover over an account to see its actions. OpenCode picks an account per run, so its ring shows the account with the most room. Providers without accounts are hidden. To hide specific providers, set `menubar.hiddenProviders` to their comma-separated IDs.
 
-Enable **Auto-switch** on a provider tab to use the same engine and settings as [`ccswap auto`](auto-switching.md). It keeps a manual selection until the threshold is reached. Click **Resume auto-switch** to release it sooner.
+With **Settings → Menu bar title → Show** set to **Auto**, the title follows the active account on the selected provider tab. On **All**, it shows the active account closest to its limit.
+
+Enable **Auto-switch** on a provider tab to use the same engine and settings as [`ccswap auto`](auto-switching.md). **Settings → Auto-switch → Strategy** sets `autoswitch.strategy` to `best` or `consume-first` for all providers. Claude keeps a manual selection until the threshold is reached. Click **Resume auto-switch** to release it sooner.
 
 **Settings → General → Background** picks the translucent macOS material (the default) or the solid graphite look. You can also set a solid background with `ccswap config set menubar.background solid`.
 
@@ -36,4 +38,4 @@ ccswap menubar --service-status      # installed? loaded? pid?
 ccswap menubar --uninstall-service   # stop it and remove the plist
 ```
 
-The agent lives at `~/Library/LaunchAgents/com.ccswap.menubar.plist` and logs to `~/Library/Logs/com.ccswap.menubar.{log,err}`. Click **Update** in the menu to install the new version and restart the menu bar once any in-progress account switch finishes. With a plain uv installation, Update records the `menubar` extra so future upgrades keep the GUI libraries. A terminal `ccswap upgrade` does the same, and leaves the menu bar on its old version if the new one can't load the GUI.
+The agent lives at `~/Library/LaunchAgents/com.ccswap.menubar.plist` and logs to `~/Library/Logs/com.ccswap.menubar.{log,err}`. Click **Update** in the menu to install the new version and restart the menu bar once any in-progress account switch finishes. It also updates the [Claude Code mod](statusline-and-mod.md) if it's on. With a plain uv installation, Update records the `menubar` extra so future upgrades keep the GUI libraries. A terminal `ccswap upgrade` does the same, and leaves the menu bar on its old version if the new one can't load the GUI.

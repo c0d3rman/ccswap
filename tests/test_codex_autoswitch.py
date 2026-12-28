@@ -15,7 +15,7 @@ from ccswap.codex_autoswitch import CodexAutoSwitchEngine
 from ccswap.models import AccountSnapshot, AccountsSnapshot
 from ccswap.quota_display import QuotaDirection, QuotaDisplay, QuotaLabels
 from ccswap.settings import AutoSwitchSettings
-from ccswap.usage_store import UsageEntry
+from ccswap.usage_store import STALE_OK_S, UsageEntry
 
 
 def _account(number: str, pct: float, *, active: bool = False) -> AccountSnapshot:
@@ -27,15 +27,17 @@ def _account(number: str, pct: float, *, active: bool = False) -> AccountSnapsho
         is_active=active,
         kind="oauth",
         switchable=True,
-        usage=UsageEntry(last_good={"five_hour": {"pct": pct}}),
+        usage=UsageEntry(last_good={"five_hour": {"pct": pct}}, age_s=0.0),
     )
 
 
 class FakeCodexSwitcher:
     def __init__(self, tmp_path: Path, accounts: tuple[AccountSnapshot, ...]) -> None:
         self.backup_dir = tmp_path
+        self.codex_home = tmp_path / "codex-home"
         self.accounts = accounts
         self.switched_to: list[str] = []
+        self.reload_daemon: list[bool] = []
         self.fetches: list[set[str] | None] = []
 
     def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
@@ -43,8 +45,9 @@ class FakeCodexSwitcher:
         active = next((a.number for a in self.accounts if a.is_active), None)
         return AccountsSnapshot(active, self.accounts, taken_at=0)
 
-    def switch_to(self, number: str, *, json_output: bool) -> dict:
+    def switch_to(self, number: str, *, json_output: bool, reload_daemon: bool = True) -> dict:
         self.switched_to.append(number)
+        self.reload_daemon.append(reload_daemon)
         source = next(account for account in self.accounts if account.is_active)
         target = next(account for account in self.accounts if account.number == number)
         return {
@@ -182,7 +185,7 @@ def _weekly_account(number, pct, reset, *, active=False, weekly_pct=20):
         usage=UsageEntry(last_good={
             "five_hour": {"pct": pct},
             "weekly": {"pct": weekly_pct, "resets_at": resets_at},
-        }),
+        }, age_s=0.0),
     )
 
 
@@ -566,7 +569,7 @@ def test_agy_engine_shares_the_standby_ordering(tmp_path):
 
 def _exhausted(number: str, resets: dict[str, str | None], *, active: bool = False) -> AccountSnapshot:
     windows = {key: {"pct": 100.0, "resets_at": at} for key, at in resets.items()}
-    return replace(_account(number, 100, active=active), usage=UsageEntry(last_good=windows))
+    return replace(_account(number, 100, active=active), usage=UsageEntry(last_good=windows, age_s=0.0))
 
 
 @pytest.mark.parametrize("second,expected", [
@@ -622,7 +625,7 @@ def _with_balance(account: AccountSnapshot, balance) -> AccountSnapshot:
     usage = dict(account.usage.last_good or {})
     if balance is not None:
         usage["credits"] = {"has_credits": True, "balance": balance}
-    return replace(account, usage=UsageEntry(last_good=usage))
+    return replace(account, usage=UsageEntry(last_good=usage, age_s=0.0))
 
 
 def _credit_events(tmp_path, monkeypatch, balances_per_tick, *,
@@ -710,3 +713,113 @@ def test_antigravity_does_not_watch_codex_credits(tmp_path, monkeypatch):
 
     ticks = _credit_events(tmp_path, monkeypatch, [[50.0], [10.0]], provider_cls=Engine)
     assert ticks == [[], []]
+
+
+def _aged(account: AccountSnapshot, age_s: float, error: str | None = "HTTP 401") -> AccountSnapshot:
+    """The entry a failed fetch leaves behind: the last good numbers, ageing."""
+    return replace(account, usage=replace(account.usage, age_s=age_s, last_error=error))
+
+
+def _run_tick(tmp_path, *accounts, **settings):
+    switcher = FakeCodexSwitcher(tmp_path, accounts)
+    events = []
+    outcome = CodexAutoSwitchEngine(
+        switcher, AutoSwitchSettings(**settings), events.append, clock=lambda: 1_000
+    ).tick()
+    return outcome, switcher.switched_to, events
+
+
+def _resetting(number: str, pct: float, resets_at: float, *, active: bool = False):
+    stamp = datetime.fromtimestamp(resets_at, tz=timezone.utc).isoformat()
+    return replace(_account(number, pct, active=active), usage=UsageEntry(
+        last_good={"weekly": {"pct": pct, "resets_at": stamp}}, age_s=0.0,
+    ))
+
+
+@pytest.mark.parametrize("active_pct", [95, 100])
+def test_never_switches_onto_a_candidate_whose_reading_went_stale(
+    tmp_path, monkeypatch, active_pct
+):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    outcome, switched_to, events = _run_tick(
+        tmp_path, _account("1", active_pct, active=True), _aged(_account("2", 5), STALE_OK_S + 1),
+    )
+
+    assert outcome is TickOutcome.BLOCKED
+    assert switched_to == []
+    assert events[-1].reason == "no-qualifying-candidate"
+    poll = next(event for event in events if event.kind == "poll")
+    assert poll.headroom["2"] is None
+    assert poll.fetch_errors == {"2": "HTTP 401"}
+
+
+def test_prefers_a_current_reading_over_a_roomier_stale_one(tmp_path, monkeypatch):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    outcome, switched_to, _ = _run_tick(
+        tmp_path, _account("1", 95, active=True),
+        _aged(_account("2", 5), STALE_OK_S + 1), _account("3", 40),
+    )
+
+    assert outcome is TickOutcome.SWITCHED
+    assert switched_to == ["3"]
+
+
+def test_one_failed_check_keeps_a_recent_reading_usable(tmp_path, monkeypatch):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    outcome, switched_to, _ = _run_tick(
+        tmp_path, _account("1", 95, active=True), _aged(_account("2", 5), STALE_OK_S),
+    )
+
+    assert outcome is TickOutcome.SWITCHED
+    assert switched_to == ["2"]
+
+
+@pytest.mark.parametrize("strategy", ["best", "consume-first"])
+def test_stale_active_reading_below_the_line_is_unknown(tmp_path, strategy):
+    outcome, switched_to, events = _run_tick(
+        tmp_path, _aged(_resetting("1", 40, 9_000, active=True), STALE_OK_S + 1),
+        _resetting("2", 10, 5_000), strategy=strategy,
+    )
+
+    assert outcome is TickOutcome.NO_ACTION
+    assert switched_to == []
+    assert events[-1].reason == "active-usage-unknown"
+
+
+@pytest.mark.parametrize("resets_at,expected", [(9_000, ["2"]), (999, [])])
+def test_stale_active_reading_over_the_line_counts_until_its_window_resets(
+    tmp_path, monkeypatch, resets_at, expected
+):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    _, switched_to, _ = _run_tick(
+        tmp_path, _aged(_resetting("1", 97, resets_at, active=True), STALE_OK_S + 1),
+        _account("2", 10),
+    )
+
+    assert switched_to == expected
+
+
+@pytest.mark.parametrize("five_hour,weekly,trigger", [
+    ((10, 999), (100, 9_000), "at-limit"),   # only the 5h window has reset
+    ((0, None), (100, 9_000), "at-limit"),   # an idle 5h window can lack a reset time
+    ((100, 999), (95, 9_000), "proactive"),  # the full 5h window has reset, weekly is at 95%
+    ((100, 999), (20, 9_000), None),         # the only window at its line has reset
+    ((100, None), (20, 9_000), None),        # no telling whether it has
+])
+def test_stale_active_windows_each_count_until_their_own_reset(
+    tmp_path, monkeypatch, five_hour, weekly, trigger
+):
+    monkeypatch.setattr("ccswap.codex.is_codex_running", lambda: False)
+    active = replace(_account("1", 0, active=True), usage=UsageEntry(last_good={
+        key: {"pct": pct, "resets_at": resets_at and datetime.fromtimestamp(
+            resets_at, tz=timezone.utc).isoformat()}
+        for key, (pct, resets_at) in {"five_hour": five_hour, "weekly": weekly}.items()
+    }))
+    _, switched_to, events = _run_tick(
+        tmp_path, _aged(active, STALE_OK_S + 1), _account("2", 10),
+    )
+
+    assert switched_to == (["2"] if trigger else [])
+    assert [event.trigger for event in events if event.kind == "switch"] == (
+        [trigger] if trigger else []
+    )

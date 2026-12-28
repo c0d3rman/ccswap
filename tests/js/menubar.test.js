@@ -156,9 +156,14 @@ test("a manual hold offers Resume auto-switch in the overview and provider tab",
   assert.deepEqual($$("#tabs button.sel").map(tn), ["All"]);
   open("Claude Code");
   assert.ok(btn("Resume auto-switch"));
+  assert.equal($(".idauto small").textContent, "Stays until 90%");
   p.providers[0].autoSwitch.hold = null;
   w.ccswap.render(p);
   assert.equal(btn("Resume auto-switch"), undefined);
+  assert.equal($(".idauto small").textContent, "Earliest weekly reset · Switches at 90%");
+  p.settings.strategy = "best";
+  w.ccswap.render(p);
+  assert.equal($(".idauto small").textContent, "Switches at 90%");
 });
 
 test("providers without accounts stay hidden and a single provider keeps its tab strip", () => {
@@ -512,6 +517,11 @@ test("quota display stays in Settings and controls the threshold editor and head
   used.value = "80";
   used.dispatchEvent(new w.Event("change"));
   assert.deepEqual(lastPost(), { action: "setThreshold", value: 80 });
+  click(btn("Consume first"));
+  assert.deepEqual(lastPost(), { action: "setStrategy", value: "consume-first" });
+  p.settings.strategy = "consume-first";
+  w.ccswap.render(structuredClone(p));
+  assert.ok(btn("Consume first").classList.contains("sel"));
 });
 
 test("label toggles change only the suffix on quotas, gauges and switch points", () => {

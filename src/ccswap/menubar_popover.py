@@ -33,7 +33,7 @@ def _reduce_transparency() -> bool:
 BRIDGE_ACTIONS = frozenset({
     "ready", "selectTab", "refresh", "switch", "rotate", "toggleAuto", "restartEngine",
     "toggleDisabled", "remove", "addLogin", "addToken", "setTitleProvider",
-    "setTitlePct", "setQuotaDisplay", "toggleQuotaLabel", "setInterval", "setThreshold", "toggleName", "toggleScoped",
+    "setTitlePct", "setQuotaDisplay", "toggleQuotaLabel", "setInterval", "setThreshold", "setStrategy", "toggleName", "toggleScoped",
     "setStyle", "setBackground", "setLaunchAtLogin", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
     "resumeAuto",
 })
@@ -113,6 +113,9 @@ def dispatch(controller, body, confirm=None) -> dict | None:
                 return bad()
             reply["ok"] = bool(controller.switch_to(pid, n))
             reply["restart"] = bool(caps.restart_after_switch)
+            switch_note = getattr(controller, "last_switch_note", None)
+            if isinstance(switch_note, str):
+                reply["note"] = switch_note
         elif action == "rotate":
             strategy = get("strategy")
             if not caps.strategies or (strategy is not None and strategy not in caps.strategies):
@@ -121,8 +124,11 @@ def dispatch(controller, body, confirm=None) -> dict | None:
             changed = getattr(controller, "last_switch_changed", True)
             reply["restart"] = bool(caps.restart_after_switch) and changed is not False
             note = getattr(controller, "last_note", None)
+            switch_note = getattr(controller, "last_switch_note", None)
             if changed is False and isinstance(note, str):
                 reply["note"] = note
+            elif changed is not False and isinstance(switch_note, str):
+                reply["note"] = switch_note
         elif action in ("toggleAuto", "restartEngine", "resumeAuto"):
             if not caps.auto_switch:
                 return bad()
@@ -186,6 +192,10 @@ def dispatch(controller, body, confirm=None) -> dict | None:
             if pct is None or not 1 <= pct <= 100:
                 return bad()
             reply["ok"] = bool(controller.set_threshold(pct))
+        elif action == "setStrategy":
+            if value not in ("best", "consume-first"):
+                return bad()
+            reply["ok"] = bool(controller.set_strategy(value))
         elif action in ("toggleName", "toggleScoped"):
             if not isinstance(value, bool):
                 return bad()
