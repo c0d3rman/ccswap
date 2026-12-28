@@ -73,6 +73,22 @@ test("clicking a strip logo switches view and marks only that tab sel", () => {
   assert.equal($$("#view .pcard").length, 4);
 });
 
+test("the title follows tab changes, including falling back to All when a tab disappears", () => {
+  const p = payload();
+  boot(p);
+  open("Claude Code");
+  w.ccswap.render(p);
+  click($("#f-settings"));
+  open("Codex");
+  open("All");
+  open("Codex");
+  p.providers[1].accounts = [];
+  w.ccswap.render(p);
+  assert.deepEqual($$("#tabs button.sel").map(tn), ["All"]);
+  assert.deepEqual(posts.slice(1), ["claude", "codex", "overview", "codex", "overview"]
+    .map((value) => ({ action: "selectTab", value })));
+});
+
 test("only inactive accounts with switch capability are clickable", () => {
   boot();
   open("Claude Code");
@@ -573,7 +589,7 @@ test("the provider heading opens its tab without switching accounts", () => {
   boot();
   click($(".pcard .head .go"));
   assert.deepEqual($$("#tabs button.sel").map(tn), ["Claude Code"]);
-  assert.equal(lastPost().action, "ready");
+  assert.deepEqual(posts, [{ action: "ready" }, { action: "selectTab", value: "claude" }]);
 });
 
 test("background setting: translucent by default, solid on request, posts setBackground", () => {

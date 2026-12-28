@@ -300,7 +300,8 @@ class MenuBarConfig:
 
     ``style`` picks the shell: the tabbed ``popover`` or the ``classic`` text
     menu. ``title_provider`` is whose numbers the menu bar title shows;
-    ``auto`` follows the active account closest to its limit. Older versions
+    ``auto`` follows the selected provider tab, or the active account
+    closest to its limit on All or in the classic menu. Older versions
     kept these in ``menubar_settings.json``; :func:`load_menubar_settings`
     imports that file once.
     """
@@ -685,7 +686,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "menubar", "titleProvider", "title_provider", "choice",
             choices=_TitleProviderChoices(),
-            help="Whose usage the menu bar title shows; auto picks the account closest to its limit",
+            help="Auto follows the selected tab. On All or in Classic, it shows the account closest to its limit.",
         ),
         SettingSpec(
             "menubar", "showAccountName", "show_account_name", "bool",

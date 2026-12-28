@@ -560,7 +560,7 @@
       ...Object.keys(ci).map((key) => setRow(names[key] || `Claude ${key}`, null, sw(ci[key], () => post({ action: "toggleIntegration", key })),
         false, key === "statusline" ? "terminal" : "plug"))));
     wrap.append(group("Menu bar title",
-      setRow("Show", "Auto follows the account closest to its limit",
+      setRow("Show", "Auto follows the selected tab. On All, it shows the account closest to its limit.",
         seg([["auto", "Auto"]].concat(shown().map((p) => [p.id, null, p.id, p.label])), data.title.setting,
           (v) => post({ action: "setTitleProvider", value: v }), true), true, "bar"),
       setRow("Percentages", null, seg(TITLE_PCT.map((v) => [v, v === "both" ? "Both" : v === "off" ? "Off" : v]), s.titlePct,
@@ -671,8 +671,11 @@
     const view = document.getElementById("view");
     const prov = shown().find((p) => p.id === tab);
     if (!prov && tab !== "overview" && tab !== "settings") tab = "overview";
-    const keep = view.dataset.tab === tab ? view.scrollTop : 0;
+    const previous = view.dataset.tab;
+    const keep = previous === tab ? view.scrollTop : 0;
     view.dataset.tab = tab;
+    // Settings keeps the last selection. A fresh page already starts on All.
+    if (previous && previous !== tab && tab !== "settings") post({ action: "selectTab", value: tab });
     // Reduce transparency (macOS accessibility) wins over the setting: tints need the material behind them.
     document.documentElement.dataset.bg = data.settings.background === "solid" || data.reduceTransparency ? "solid" : "translucent";
     drawHead();

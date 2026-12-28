@@ -527,6 +527,50 @@ def test_title_provider_follows_setting_including_auto(env):
     assert ctl.title_label() == "Claude Code"
 
 
+def test_auto_title_tracks_the_selected_tab_and_its_active_account(env):
+    ctl = refreshed(env)
+    ctl.settings.title_provider = "auto"
+
+    def select(tab):
+        assert menubar_popover.dispatch(ctl, {"action": "selectTab", "value": tab})["ok"]
+
+    assert ctl.title_provider() == "codex"
+    select("claude")
+    assert ctl.payload()["title"] == {"setting": "auto", "resolved": "claude", "text": "a · 10% · 20%"}
+    assert ctl.title_label() == "Claude Code"
+    assert menubar_popover.title_ring_pct(ctl.payload()) == 20
+    env.sw["claude"].snapshot = snap((1, "a@x.com", usage()), (2, "b@x.com", usage(90, 95)), active="2")
+    refreshed(env)
+    assert ctl.title(icon=False) == "b · 90% · 95%"
+    select("codex")
+    assert ctl.title(icon=False) == "c · 50% · 60%"
+    assert menubar_popover.title_ring_pct(ctl.payload()) == 60
+    select("overview")
+    assert ctl.title_provider() == "claude"
+    assert all(not sw.calls for sw in env.sw.values())
+
+
+def test_auto_tab_never_overrides_a_pin_or_shows_a_hidden_or_inactive_provider(env):
+    ctl = refreshed(env)
+    assert menubar_popover.dispatch(ctl, {"action": "selectTab", "value": "codex"})["ok"]
+    assert ctl.title_provider() == "claude"
+    ctl.settings.title_provider = "auto"
+    ctl.settings.hidden_providers = "codex"
+    assert ctl.title_provider() == "claude"
+    ctl.settings.hidden_providers = None
+    ctl.states["codex"].adapted["active_email"] = None
+    assert ctl.title_provider() == "claude"
+
+
+def test_auto_title_resets_on_webview_reload(env):
+    ctl = refreshed(env)
+    ctl.settings.title_provider = "auto"
+    assert menubar_popover.dispatch(ctl, {"action": "selectTab", "value": "claude"})["ok"]
+    assert ctl.title_provider() == "claude"
+    assert menubar_popover.dispatch(ctl, {"action": "ready"})["ok"]
+    assert ctl.title_provider() == "codex"
+
+
 def test_quota_display_applies_to_the_title_and_saves_the_default(env):
     ctl = refreshed(env)
     ctl.states["claude"].adapted.update(

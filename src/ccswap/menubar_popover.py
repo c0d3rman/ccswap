@@ -31,7 +31,7 @@ def _reduce_transparency() -> bool:
 
 # Messages the page may post; anything else is dropped.
 BRIDGE_ACTIONS = frozenset({
-    "ready", "refresh", "switch", "rotate", "toggleAuto", "restartEngine",
+    "ready", "selectTab", "refresh", "switch", "rotate", "toggleAuto", "restartEngine",
     "toggleDisabled", "remove", "addLogin", "addToken", "setTitleProvider",
     "setTitlePct", "setQuotaDisplay", "toggleQuotaLabel", "setInterval", "setThreshold", "toggleName", "toggleScoped",
     "setStyle", "setBackground", "setLaunchAtLogin", "toggleIntegration", "refreshCreds", "openLog", "upgrade", "quit",
@@ -95,7 +95,15 @@ def dispatch(controller, body, confirm=None) -> dict | None:
         return _int(get("number"))
 
     try:
-        if action in ("ready", "quit"):
+        if action == "ready":
+            controller.selected_provider = None  # a reloaded page starts on All
+            return reply
+        if action == "selectTab":
+            if not isinstance(value, str) or value not in ("overview", *PROVIDERS):
+                return bad()
+            controller.selected_provider = None if value == "overview" else value
+            return reply
+        if action == "quit":
             return reply
         if action == "refresh":
             controller.refresh(pid, full=True)
@@ -222,8 +230,8 @@ _PROVIDER_ACTIONS = frozenset({
 # Credential writes, Keychain reads and network calls: seconds on the main
 # thread would freeze the page's spinner, so they run on an action thread.
 BACKGROUND_ACTIONS = frozenset({"switch", "rotate", "remove", "addLogin", "addToken", "refreshCreds", "upgrade", "resumeAuto"})
-# Allowed while one runs: a page reload, and a refresh that only starts its own worker.
-WHILE_BUSY = frozenset({"ready", "refresh"})
+# Navigation only changes the display. Refresh starts its own worker.
+WHILE_BUSY = frozenset({"ready", "selectTab", "refresh"})
 
 
 # AppKit's NSApplicationTerminateReply (NSTerminateCancel is 0); plain ints so
@@ -540,7 +548,9 @@ def _make_shell_class():
             action = reply["action"]
             if action == "ready":
                 self.page_ready = True
-                self.push()
+            if action in ("ready", "selectTab"):
+                # Navigation has no pending action to acknowledge in the page.
+                self.repaint()
                 return
             if action == "quit" and reply["ok"]:  # not a busy refusal
                 self.controller.stop()

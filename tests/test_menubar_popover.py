@@ -71,6 +71,8 @@ def test_remove_needs_confirmation():
 
 
 def test_settings_actions_validated():
+    for invalid in ("settings", "unknown", None, []):
+        assert not run({"action": "selectTab", "value": invalid})[0]["ok"]
     assert not run({"action": "setTitleProvider", "value": "nope"})[0]["ok"]
     assert run({"action": "setTitleProvider", "value": "auto"})[1] == [("set_display", ("title_provider", "auto"), {})]
     assert not run({"action": "setInterval", "value": 1})[0]["ok"]
@@ -255,6 +257,21 @@ def test_second_action_while_one_runs_is_refused_not_run():
     assert got[-1][0]["ok"] and got[-1][0]["action"] == "switch" and "busy" not in got[-1][0]
     runner.handle({"action": "toggleName", "value": True})  # free again
     assert got[-1][0] == {"ok": True, "action": "toggleName"}
+
+
+def test_navigation_during_a_switch_keeps_the_action_pending():
+    gate = threading.Event()
+    ctl = ThreadedCtl(gate)
+    runner, got, _ = _runner(ctl)
+    runner.handle({"action": "switch", "provider": "claude", "number": 2})
+    try:
+        runner.handle({"action": "selectTab", "value": "codex"})
+        assert got[0][0] == {"action": "selectTab", "ok": True}
+        assert ctl.selected_provider == "codex" and runner.running == "switch"
+    finally:
+        gate.set()
+        ctl.drain()
+    assert got[-1][0]["action"] == "switch" and runner.running is None
 
 
 def test_remove_confirms_on_main_before_the_action_thread():

@@ -226,6 +226,7 @@ class MenuBarController:
         self.last_switch_changed = True  # False when the last rotate kept the same account
         self._logger = getattr(claude_switcher, "_logger", None) or logging.getLogger("ccswap")
         self.settings = MenuBarSettings.load(backup_root)
+        self.selected_provider: str | None = None  # popover tab, never a saved title pin
         self._quota_stamp = settings_stamp(backup_root)
         self.quota_display = load_ui_settings(backup_root).effective_quota_display
         self.states: dict[str, ProviderState] = {}
@@ -487,12 +488,15 @@ class MenuBarController:
         )
 
     def title_provider(self) -> str:
-        """menubar.resolve_title_provider over the active accounts."""
+        """Auto follows a visible tab with an active account, then the tightest limit."""
+        hidden = self.settings.hidden()
         actives = {
             pid: s.adapted["active_usage"]
             for pid, s in self.states.items()
-            if s.adapted and s.adapted["active_email"] is not None and pid not in self.settings.hidden()
+            if s.adapted and s.adapted["active_email"] is not None and pid not in hidden
         }
+        if self.settings.title_provider == "auto" and self.selected_provider in actives:
+            return self.selected_provider
         return resolve_title_provider(self.settings.title_provider, actives)
 
     def title(self, icon: bool = True) -> str:
