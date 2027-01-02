@@ -9,9 +9,12 @@ import json
 import logging
 import math
 import os
+import signal
 import sys
 import threading
+import time
 from pathlib import Path
+from typing import NoReturn
 
 import ccswap
 from ccswap import paths, printer
@@ -159,8 +162,9 @@ Examples:
 
     # The parser's --help belongs on stdout. Nothing printed after it does:
     # see _run_launch.
+    protocol_stdout = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        _run_launch(args, tail)
+        _run_launch(args, tail, protocol_stdout=protocol_stdout)
 
 
 def _add_session_options(parser: argparse.ArgumentParser) -> None:
@@ -297,11 +301,21 @@ def _rc_command(verb: str, argv: list[str]) -> None:
     if args.worktree:
         claude_args += ["--spawn", "worktree"]
     # Stdout is claude's here as well: see _run_launch.
+    protocol_stdout = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):
-        _run_launch(args, [*claude_args, *forwarded, *argv[split + 1 :]])
+        _run_launch(
+            args,
+            [*claude_args, *forwarded, *argv[split + 1 :]],
+            protocol_stdout=protocol_stdout,
+        )
 
 
-def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
+def _run_launch(
+    args: argparse.Namespace,
+    tail: list[str],
+    *,
+    protocol_stdout=None,
+) -> None:
     """Resolve the account for `cswap run` and hand the terminal to claude.
 
     Runs with stdout redirected to stderr. Stdout belongs to claude, and a
@@ -319,7 +333,7 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         _guard_root(switcher)
 
-        from ccswap.session import SessionManager, auto_pick_slot
+        from ccswap.session import SessionManager, auto_pick_slot, describe_fail_closed_block
         from ccswap.settings import load_run_settings
 
         manager = SessionManager(switcher)
@@ -423,10 +437,47 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 )
                 return  # only reachable in tests
             if fail_closed:
-                error(
+                from ccswap.stream_json import (
+                    fail_closed_quota_summary,
+                    is_claude_stream_json_invocation,
+                    resumed_session_id,
+                    serve_fail_closed_stream_json,
+                )
+
+                if is_claude_stream_json_invocation(tail):
+                    try:
+                        summary = fail_closed_quota_summary(
+                            switcher, require_session=args.require_session
+                        )
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "stream-json fail-closed summary failed", exc_info=True
+                        )
+                        summary = None
+                    if summary is not None:
+                        sys.exit(
+                            serve_fail_closed_stream_json(
+                                summary,
+                                session_id=resumed_session_id(tail),
+                                stdout=protocol_stdout,
+                            )
+                        )
+                try:
+                    detail = describe_fail_closed_block(
+                        switcher, require_session=args.require_session
+                    )
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "fail-closed detail formatting failed", exc_info=True
+                    )
+                    detail = ""
+                msg = (
                     "ccswap run: no account has room under the autoswitch "
                     "threshold; refusing to launch (--fail-closed)."
                 )
+                if detail:
+                    msg = f"{msg} [{detail}]"
+                error(msg)
                 sys.exit(3)
             if args.require_session:
                 raise ClaudeSwitchError(
@@ -997,6 +1048,138 @@ def _hub_command(argv: list[str]) -> None:
         pass
 
 
+def _keeper_command(argv: list[str]) -> None:
+    from ccswap import keeper, keeper_files
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} keeper",
+        description=(
+            "Sign in once on one always-on machine and lend the logins to your others "
+            "over SSH. Only the keeper renews them. It can also keep CLAUDE.md and "
+            "AGENTS.md the same on every machine."
+        ),
+    )
+    commands = parser.add_subparsers(dest="action", required=True)
+    for action, text in (("login", "sign an account in on this keeper"),
+                         ("remove", "forget an account on this keeper")):
+        sub = commands.add_parser(action, help=text)
+        sub.add_argument("provider", choices=keeper.PROVIDERS)
+        sub.add_argument("name", help="a short name for the account, such as work")
+    lease = commands.add_parser("lease", help="print a login for a borrowing machine (used over SSH)")
+    lease.add_argument("provider", choices=keeper.PROVIDERS)
+    lease.add_argument("--current", metavar="NAME")
+    lease.add_argument("--prefer", metavar="NAME")
+    commands.add_parser("exchange-files", help="reconcile shared files from stdin (used over SSH)")
+    connect = commands.add_parser("connect", help="choose what this machine gets from a keeper")
+    connect.add_argument("host", help="the keeper's SSH host name, or 'local' on the keeper itself")
+    connect.add_argument("providers", nargs="*", metavar="PROVIDER", help=", ".join(keeper.PROVIDERS))
+    connect.add_argument("--prefer", action="append", default=[], metavar="PROVIDER=NAME",
+                         help="account to use while it has quota left")
+    connect.add_argument("--files", nargs="*", metavar="PATH",
+                         help=f"share these files (default: {', '.join(keeper_files.DEFAULT_FILES)})")
+    sync = commands.add_parser("sync", help="borrow logins and exchange shared files now")
+    sync.add_argument("--replace", action="store_true",
+                      help="back up this machine's own login and borrow instead")
+    sync.add_argument("--use", choices=("mine", "theirs", "keeper"), help="settle files changed on both sides")
+    commands.add_parser("run", help="renew and sync every 30 minutes, in this terminal")
+    commands.add_parser("install", help="do that at login as a launchd service (macOS)")
+    commands.add_parser("uninstall", help="stop and remove the service")
+    commands.add_parser("status", help="show the kept logins, what is borrowed, and the service")
+    args = parser.parse_args(argv)
+    try:
+        guard = _sigterm_saves_renewals if args.action in ("run", "lease", "sync") else contextlib.nullcontext
+        with guard():
+            sys.exit(_keeper_action(args))
+    except (ClaudeSwitchError, OSError) as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+def _keeper_action(args) -> int:
+    from ccswap import keeper, keeper_files, launch_agent
+
+    if args.action == "login":
+        keeper.login(args.provider, args.name)
+        print(f"Signed in {args.provider}/{args.name} on this keeper.")
+    elif args.action == "remove":
+        keeper.remove(args.provider, args.name)
+        print(f"Removed {args.provider}/{args.name}. Machines that borrowed it keep their copy until it expires.")
+    elif args.action == "lease":
+        if sys.stdout.isatty():
+            raise keeper.KeeperError("a lease is a working login; it is not printed to a terminal")
+        print(json.dumps(keeper.lease(args.provider, args.current, args.prefer)))
+    elif args.action == "exchange-files":
+        try:
+            request = json.loads(sys.stdin.buffer.read())
+        except ValueError as exc:
+            raise keeper.KeeperError("the request was not JSON") from exc
+        print(json.dumps(keeper_files.exchange(request)))
+    elif args.action == "connect":
+        prefer = {}
+        for item in args.prefer:
+            provider, _, name = item.partition("=")
+            if provider not in args.providers or not name:
+                raise keeper.KeeperError(f"--prefer {item}: use PROVIDER=NAME with a provider you listed")
+            prefer[provider] = name
+        unknown = [p for p in args.providers if p not in keeper.PROVIDERS]
+        if unknown:
+            raise keeper.KeeperError(f"unknown provider {unknown[0]}; use {', '.join(keeper.PROVIDERS)}")
+        files = [keeper_files.from_argument(p) for p in (args.files or keeper_files.DEFAULT_FILES)]
+        if args.files is None:
+            files = []
+        if not args.providers and not files:
+            raise keeper.KeeperError("name a provider to borrow, or pass --files")
+        keeper.connect(args.host, args.providers, prefer, files)
+        print(f"Connected to {args.host}. Next: `{_prog_name()} keeper sync`.")
+    elif args.action == "sync":
+        done, problems = keeper.sync(replace=args.replace)
+        try:
+            more, failed = keeper_files.sync_files(args.use)
+        except ClaudeSwitchError as exc:
+            more, failed = [], [str(exc)]
+        for line in done + more:
+            print(line)
+        for line in problems + failed:
+            error(f"Error: {line}")
+        return 1 if problems or failed else 0
+    elif args.action == "run":
+        while True:
+            done, problems = keeper.run_once()
+            for line in done:
+                print(time.strftime("%F %T"), line, flush=True)
+            for line in problems:
+                print(time.strftime("%F %T"), line, file=sys.stderr, flush=True)
+            time.sleep(keeper.INTERVAL_S)
+    elif args.action == "install":
+        result = launch_agent.install(label=launch_agent.KEEPER_LABEL)
+        print(f"Keeper service installed ({result['label']}).")
+        print(f"  plist: {result['plist']}")
+        print(f"  logs:  {result['stderr_log']}")
+    elif args.action == "uninstall":
+        result = launch_agent.uninstall(label=launch_agent.KEEPER_LABEL)
+        removed = result["was_loaded"] or result["removed_plist"]
+        print("Keeper service removed." if removed else "Keeper service was not installed.")
+    else:
+        for row in keeper.status_rows():
+            left = row["expires_at"]
+            life = "no end date" if left is None else f"token good for {(left - time.time()) / 86400:.1f} days"
+            used = "usage unknown" if row["used"] is None else f"{row['used']:.0f}% used"
+            print(f"{row['provider']}/{row['account']}: {life}, {used}")
+        config = keeper.client_config()
+        if config:
+            print(f"Keeper: {config['host']}")
+            for provider, entry in config["providers"].items():
+                print(f"  {provider}: {entry.get('account') or 'not synced yet'}")
+            for path in config.get("files") or {}:
+                print(f"  ~/{path}")
+        if sys.platform == "darwin":
+            return _print_service_status(
+                launch_agent.status(label=launch_agent.KEEPER_LABEL), "Keeper", "keeper install")
+    return 0
+
+
 def _hub_service(args) -> int:
     """Handle ``hub install|uninstall|status``, like ``auto --install-service``."""
     from ccswap import hub, launch_agent
@@ -1445,11 +1628,56 @@ def _provider_command(spec, argv: list[str]) -> None:
         sys.exit(1)
 
 
+def _codex_resume_command(codex_args: list[str]) -> None:
+    """Handle ``ccswap codex resume [<codex resume args>]``.
+
+    Moves Codex's background server to the selected account if a switch had to
+    leave it alone, then becomes ``codex resume``. A server that can't be moved
+    is reported, but never keeps the session from opening.
+    """
+    from ccswap import codex_daemon as cd
+    from ccswap.codex import _codex_restart_hint
+    from ccswap.codex_binary import resolve_codex_binary
+
+    try:
+        command = [*resolve_codex_binary(os.environ), "resume", *codex_args]
+    except ClaudeSwitchError as exc:
+        error(f"Error: {exc}")
+        sys.exit(1)
+    if "--no-daemon" not in codex_args:  # that session reads auth.json itself
+        try:
+            switcher = CodexAccountSwitcher()
+            outcome = cd.prepare_launch(
+                switcher.codex_home, switcher.backup_dir, switcher.current_account_number())
+        except (ClaudeSwitchError, OSError):
+            outcome = cd.UNKNOWN
+        if outcome == cd.RESTARTED:
+            print(dimmed(_codex_restart_hint(outcome)), file=sys.stderr, flush=True)
+        elif outcome not in (None, cd.NOT_RUNNING):
+            warning(_codex_restart_hint(outcome), file=sys.stderr)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        if sys.platform == "win32":
+            from ccswap import spawn
+
+            sys.exit(spawn.run(command).returncode)
+        os.execv(command[0], command)
+    except OSError as exc:
+        error(f"Error: Could not start Codex: {exc}")
+        sys.exit(1)
+
+
 def _codex_command(argv: list[str]) -> None:
     """Handle ``cswap codex`` account management commands."""
     from ccswap import codex_models
 
-    is_run = next((arg for arg in argv if not arg.startswith("-")), None) == "run"
+    action = next((arg for arg in argv if not arg.startswith("-")), None)
+    if action == "resume" and not {"-h", "--help"} & set(argv[:argv.index("resume")]):
+        # Everything after it is Codex's own.
+        _codex_resume_command(argv[argv.index("resume") + 1:])
+        return
+    is_run = action == "run"
     parser_type = _CodexRunParser if is_run else argparse.ArgumentParser
     parser = parser_type(
         prog=f"{_prog_name()} codex",
@@ -1500,6 +1728,9 @@ def _codex_command(argv: list[str]) -> None:
                      help="Join a live session, accepting refresh-token races")
 
 
+    # Dispatched above; listed here for --help.
+    subcommands.add_parser(
+        "resume", help="Run 'codex resume' on the selected account, even right after a switch")
     redeem = subcommands.add_parser(
         "redeem-reset", help="Redeem one banked reset for a saved Codex account"
     )
@@ -1612,9 +1843,9 @@ def _codex_command(argv: list[str]) -> None:
         elif args.action == "standby":
             _run_standby(switcher, "Codex", args.account, args.unset)
         elif args.action == "auto":
-            import signal
             import time as _time
 
+            from ccswap.autoswitch import TickOutcome
             from ccswap.codex_autoswitch import CodexAutoSwitchEngine
             from ccswap.printer import accent, yellowed
             from ccswap.settings import load_settings, merged_with_cli
@@ -1627,7 +1858,7 @@ def _codex_command(argv: list[str]) -> None:
                 line = event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
                 if event.kind == "switch":
                     line = accent(line)
-                elif event.kind == "error":
+                elif event.kind in ("error", "codex-restart-needed"):
                     line = yellowed(line)
                 else:
                     line = dimmed(line)
@@ -1637,19 +1868,29 @@ def _codex_command(argv: list[str]) -> None:
             engine = CodexAutoSwitchEngine(
                 switcher, settings, emit, dry_run=args.dry_run
             )
+            stopped_by = _arm_stop_signals(engine.stop)
             _claim_or_exit(engine, args.json)
             if args.once:
-                sys.exit(engine.tick().value)
+                outcome = engine.tick()
+                if not args.dry_run:
+                    _spawn_codex_reload_retry()  # no loop here to watch for the exit
+                if outcome is TickOutcome.NO_ACTION and stopped_by:
+                    _exit_auto(128 + stopped_by[0])
+                _exit_auto(outcome.value)
             if not args.json:
-                print(
-                    dimmed(
-                        f"Codex auto-switch running: threshold {settings.threshold:.0f}%, "
-                        f"every {settings.interval_seconds:.0f}s"
-                        f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                with contextlib.suppress(OSError):
+                    print(
+                        dimmed(
+                            f"Codex auto-switch running: threshold {settings.threshold:.0f}%, "
+                            f"every {settings.interval_seconds:.0f}s"
+                            f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                        )
                     )
-                )
-            signal.signal(signal.SIGTERM, lambda *_: engine.stop())
-            sys.exit(engine.run_loop())
+            code = engine.run_loop()
+            if signal.SIGINT in stopped_by:
+                _say_auto_stopped(args.json)
+                code = 130
+            _exit_auto(code)
         else:
             if args.account:
                 result = switcher.switch_to(args.account, json_output=args.json)
@@ -1663,6 +1904,11 @@ def _codex_command(argv: list[str]) -> None:
         else:
             error(f"Error: {exc}")
         sys.exit(1)
+    except KeyboardInterrupt:
+        if args.action != "auto":
+            raise
+        _say_auto_stopped(args.json)
+        _exit_auto(130)
     except OSError:
         if args.action != "run":
             raise
@@ -1995,6 +2241,18 @@ def _opencode_ultra_keys(switcher, args) -> None:
         print(f"Removed Gemini API credit key {key_id} (spend ledger kept)")
 
 
+@contextlib.contextmanager
+def _sigterm_saves_renewals():
+    """Exit on SIGTERM the way Ctrl-C does, so a renewal out in a worker
+    thread is still saved. Antigravity recovers a rotated login
+    after the process dies, and unwinding its call would discard it."""
+    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | None:
     """Run ``list`` across providers, honoring ``--provider`` and ``--json``.
 
@@ -2008,9 +2266,10 @@ def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | Non
 
     provider = args.provider
     if provider == "claude":
-        return claude_switcher.list_accounts(
-            show_token_status=args.token_status, json_output=args.json, sort=args.sort
-        )
+        with _sigterm_saves_renewals():
+            return claude_switcher.list_accounts(
+                show_token_status=args.token_status, json_output=args.json, sort=args.sort
+            )
     if provider != "all":
         switcher = _new_provider(registry.get(provider), args.debug)
         if args.json:
@@ -2028,9 +2287,10 @@ def _list_dispatch(claude_switcher: "ClaudeAccountSwitcher", args) -> dict | Non
         if spec.id != "claude":
             _print_provider_list(_new_provider(spec, args.debug), sort=args.sort)
         elif claude_switcher.sequence_file.exists():
-            claude_switcher.list_accounts(
-                show_token_status=args.token_status, json_output=False, sort=args.sort
-            )
+            with _sigterm_saves_renewals():
+                claude_switcher.list_accounts(
+                    show_token_status=args.token_status, json_output=False, sort=args.sort
+                )
         else:
             print(dimmed("  No Claude Code accounts."))
     return None
@@ -2044,9 +2304,10 @@ def _list_all_json(claude_switcher, args) -> dict:
 
     def section(spec):
         if spec.id == "claude":  # needs show_token_status
-            return claude_switcher.list_accounts(
-                show_token_status=args.token_status, json_output=True, sort=args.sort
-            )
+            with _sigterm_saves_renewals():
+                return claude_switcher.list_accounts(
+                    show_token_status=args.token_status, json_output=True, sort=args.sort
+                )
         return _new_provider(spec, args.debug).list_payload(args.sort)
 
     out: dict = {}
@@ -2104,6 +2365,51 @@ def _emit_line(line: str) -> None:
 _SIDE_STOP_GRACE_S = 0.5
 
 
+def _arm_stop_signals(stop) -> list[int]:
+    """Make the first Ctrl-C or SIGTERM call ``stop``; a second Ctrl-C aborts.
+
+    Without a handler KeyboardInterrupt lands anywhere in the check, such as
+    between the switch and the record of it, and the next engine then sees no
+    cooldown. Armed before the first tick, ``--once`` included. Returns the
+    list the signals received are added to.
+    """
+    stopped_by: list[int] = []
+
+    def first(signum: int) -> None:
+        stopped_by.append(signum)
+        stop()
+
+    def interrupt(*_) -> None:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        first(signal.SIGINT)
+        # os.write, not print: this can interrupt a print to the same stream.
+        with contextlib.suppress(OSError):
+            os.write(2, b"\nStopping after this check. Ctrl-C again quits now.\n")
+
+    # A repeated SIGTERM only asks again: aborting could cut a switch in half.
+    signal.signal(signal.SIGTERM, lambda *_: first(signal.SIGTERM))
+    signal.signal(signal.SIGINT, interrupt)
+    return stopped_by
+
+
+def _say_auto_stopped(json_output: bool) -> None:
+    with contextlib.suppress(OSError):
+        print(
+            f"\n{dimmed('Auto-switch stopped')}",
+            file=sys.stderr if json_output else sys.stdout,
+        )
+
+
+def _exit_auto(code: int) -> NoReturn:
+    # Text a failed write left buffered would make Python's exit flush exit 120.
+    for stream in filter(None, (sys.stdout, sys.stderr)):
+        try:
+            stream.flush()
+        except OSError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+    sys.exit(code)
+
+
 def _claim_or_exit(engine, json_output: bool) -> None:
     """Take the engine's lock before announcing a start, or stop here.
 
@@ -2112,22 +2418,23 @@ def _claim_or_exit(engine, json_output: bool) -> None:
     try:
         engine.claim()
     except LockError as e:
-        if json_output:
-            print(json.dumps(error_envelope(e)))
-        else:
-            error(f"Error: {e}")
-        sys.exit(0)
+        with contextlib.suppress(OSError):
+            if json_output:
+                print(json.dumps(error_envelope(e)))
+            else:
+                error(f"Error: {e}")
+        _exit_auto(0)
 
 
 def _claimed(side_engine) -> bool:
     """Whether a side engine (Antigravity, Codex) got its lock; a busy one
     is reported and skipped, so Claude switching keeps running."""
-    from ccswap.autoswitch import ErrorEvent
+    from ccswap.autoswitch import ErrorEvent, _deliver
 
     try:
         side_engine.claim()
     except LockError as e:
-        side_engine.on_event(ErrorEvent(message=str(e), transient=False))
+        _deliver(side_engine, ErrorEvent(message=str(e), transient=False))
         return False
     return True
 
@@ -2156,10 +2463,11 @@ def _stop_side_thread(
     if side_thread.is_alive():
         # A /usage read can take up to a minute; say so instead of looking hung.
         note = dimmed(f"Waiting for the {label} check to finish. Ctrl-C again quits now.")
-        if json_output:
-            print(note, file=sys.stderr, flush=True)
-        else:
-            _emit_line(note)
+        with contextlib.suppress(OSError):
+            if json_output:
+                print(note, file=sys.stderr, flush=True)
+            else:
+                _emit_line(note)
         side_thread.join()
 
 
@@ -2173,7 +2481,6 @@ def _auto_command(argv: list[str]) -> None:
     systemd timers): 0 switched, 1 error, 2 no action needed, 3 blocked
     (no viable target / all accounts exhausted).
     """
-    import signal
     import time as _time
 
     parser = argparse.ArgumentParser(
@@ -2190,6 +2497,7 @@ Exit codes with --once:
   1  error (network trouble, lock contention, ...)
   2  no action needed
   3  blocked: wanted to switch but no viable target / all exhausted
+  130/143  the check was stopped by Ctrl-C/SIGTERM
 
 Examples:
   ccswap auto                       # foreground loop, switch at 90% used
@@ -2359,7 +2667,7 @@ Defaults live in settings.json in the backup root; flags override them.
                 "settings.json, so use 'ccswap config set' for thresholds"
             )
 
-    from ccswap.autoswitch import AutoSwitchEngine, AutoSwitchEvent
+    from ccswap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, TickOutcome
     from ccswap.printer import accent, yellowed
     from ccswap.settings import load_settings, merged_with_cli
 
@@ -2374,7 +2682,8 @@ Defaults live in settings.json in the backup root; flags override them.
         line = prefix + event.human(load_ui_settings(switcher.backup_dir).effective_quota_display)
         if event.kind in ("switch", "burn-switch"):
             line = accent(line)
-        elif event.kind in ("error", "account-quarantined", "waste-warning"):
+        elif event.kind in ("error", "account-quarantined", "relogin-required", "waste-warning",
+                            "codex-restart-needed"):
             line = yellowed(line)
         elif event.kind in ("poll", "no-switch", "sleep"):
             line = dimmed(line)
@@ -2461,44 +2770,52 @@ Defaults live in settings.json in the backup root; flags override them.
             if side is not None
         ]
 
-        _claim_or_exit(engine, args.json)
-        if args.once:
-            outcome = engine.tick()
-            for side, _name, _label in side_engines:
-                if _claimed(side):
-                    side.tick()  # the exit code stays Claude's outcome
-            sys.exit(outcome.value)
-
-        # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
-        def stop(*_) -> None:
+        def stop() -> None:
             engine.stop()
             for side, _name, _label in side_engines:
                 side.stop()
 
-        signal.signal(signal.SIGTERM, stop)
+        stopped_by = _arm_stop_signals(stop)
+        _claim_or_exit(engine, args.json)
+        if args.once:
+            outcome = engine.tick()
+            for side, _name, _label in side_engines:
+                if not stopped_by and _claimed(side):
+                    side.tick()  # the exit code stays Claude's outcome
+            if codex_engine is not None and not args.dry_run:
+                _spawn_codex_reload_retry()  # no loop here to watch for the exit
+            if outcome is TickOutcome.NO_ACTION and stopped_by:
+                # The check may have been cut short, so report the signal as a
+                # shell does and not "no action needed".
+                _exit_auto(128 + stopped_by[0])
+            _exit_auto(outcome.value)
+
         if not args.json:
-            print(
-                dimmed(
-                    f"Auto-switch running: threshold {settings.threshold:.0f}%, "
-                    f"every {settings.interval_seconds:.0f}s"
-                    f"{_gate_banner(settings)}"
-                    f"{', Antigravity on' if agy_engine is not None else ''}"
-                    f"{', Codex on' if codex_engine is not None else ''}"
-                    f"{', Burn on' if burn_coordinator is not None else ''}"
-                    f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+            # A lost line must not keep the loop from starting.
+            with contextlib.suppress(OSError):
+                print(
+                    dimmed(
+                        f"Auto-switch running: threshold {settings.threshold:.0f}%, "
+                        f"every {settings.interval_seconds:.0f}s"
+                        f"{_gate_banner(settings)}"
+                        f"{', Antigravity on' if agy_engine is not None else ''}"
+                        f"{', Codex on' if codex_engine is not None else ''}"
+                        f"{', Burn on' if burn_coordinator is not None else ''}"
+                        f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                    )
                 )
-            )
             from ccswap.claude_integration import account_dialog_hint_due
 
             if not args.dry_run and account_dialog_hint_due(switcher.backup_dir):
-                print(
-                    muted(
-                        "Claude Code may pause open sessions after an account "
-                        "switch. To let them carry on, run `ccswap config set "
-                        "claude.disableAccountDialog true` (false hides this note)."
-                    ),
-                    file=sys.stderr,
-                )
+                with contextlib.suppress(OSError):
+                    print(
+                        muted(
+                            "Claude Code may pause open sessions after an account "
+                            "switch. To let them carry on, run `ccswap config set "
+                            "claude.disableAccountDialog true` (false hides this note)."
+                        ),
+                        file=sys.stderr,
+                    )
         side_threads = []
         for side, name, label in side_engines:
             # Its own thread: an Antigravity or Codex usage read can hold its
@@ -2517,19 +2834,21 @@ Defaults live in settings.json in the backup root; flags override them.
                 side.stop()  # stop every loop first so the waits overlap
             for side, thread, label in side_threads:
                 _stop_side_thread(side, thread, args.json, label)
-        sys.exit(code)
+        if signal.SIGINT in stopped_by:
+            # Said here, not in the handler, which may run inside a print.
+            _say_auto_stopped(args.json)
+            code = 130
+        _exit_auto(code)
     except ClaudeSwitchError as e:
-        if args.json:
-            print(json.dumps(error_envelope(e)))
-        else:
-            error(f"Error: {e}")
-        sys.exit(1)
+        with contextlib.suppress(OSError):
+            if args.json:
+                print(json.dumps(error_envelope(e)))
+            else:
+                error(f"Error: {e}")
+        _exit_auto(1)
     except KeyboardInterrupt:
-        print(
-            f"\n{dimmed('Auto-switch stopped')}",
-            file=sys.stderr if args.json else sys.stdout,
-        )
-        sys.exit(130)
+        _say_auto_stopped(args.json)
+        _exit_auto(130)
 
 
 def _burn_command(argv: list[str]) -> None:
@@ -3033,14 +3352,21 @@ def _use_native_tls() -> None:
     with its own bundled roots) is unaffected. ``truststore`` delegates to them.
 
     Best-effort: on any failure fall back to stdlib ``ssl`` rather than block
-    the CLI over a TLS-trust nicety.
+    the CLI over a TLS-trust nicety, but say so: a root an administrator added
+    to the OS store (a corporate proxy's CA) may not be trusted by the fallback.
     """
     try:
         import truststore
 
         truststore.inject_into_ssl()
-    except Exception:
-        pass
+    except Exception as e:
+        logging.getLogger("ccswap").warning(
+            "The system's certificate store cannot be used (%s: %s). Using "
+            "Python's own certificate check instead, which may reject a "
+            "certificate authority trusted only by the system.",
+            type(e).__name__,
+            e,
+        )
 
 
 def _menubar_service(args) -> int:
@@ -3156,23 +3482,23 @@ def main() -> None:
 # Commands that finish a pending Codex reload themselves (switch, the auto
 # engines, the TUI), or that run often enough (hooks) to stay lean.
 _NO_CODEX_RELOAD_RETRY = frozenset(
-    {"auto", "guard", "hub", "tui", "--tui", "watch", "--watch", "--no-mouse"}
+    {"auto", "guard", "hub", "keeper", "tui", "--tui", "watch", "--watch", "--no-mouse"}
 )
 
 
 def _finish_pending_codex_reload(argv: list[str]) -> None:
-    """Restart Codex's background server if an earlier switch had to skip it
-    (a Codex session was running) and no session is left now.
+    """Make sure something is waiting to restart Codex's background server if
+    an earlier switch had to skip it (a Codex session was running).
 
-    Any command does this, so the restart isn't left to ``codex auto`` or the
-    menu bar. Costs one file check when nothing is pending; never raises. The
-    retry runs in a detached process: its scans and restart can take ~45s,
-    longer than the mod and Raycast wait for ``list --json``.
+    The switch started a detached process for that; any command starts it again
+    in case it is gone (a reboot, say). Costs one file check when nothing is
+    pending; never raises.
     """
     try:
-        head = argv[:2]
+        # Options such as --debug may come before the verb.
+        head = [*argv[:1], *[arg for arg in argv[1:] if not arg.startswith("-")][:1]]
         if not argv or argv[0] in _NO_CODEX_RELOAD_RETRY or head in (
-            ["codex", "switch"], ["codex", "auto"],
+            ["codex", "switch"], ["codex", "auto"], ["codex", "resume"],
         ):
             return  # bare `ccswap` opens the TUI, which retries on its own
         from ccswap.codex_daemon import PENDING_FILENAME
@@ -3186,26 +3512,10 @@ def _finish_pending_codex_reload(argv: list[str]) -> None:
 
 
 def _spawn_codex_reload_retry() -> None:
-    import subprocess
-
-    if sys.platform == "win32":
-        return  # sessions_running can't tell sessions apart there, so no restart
-    subprocess.Popen(
-        # -P: never import from the user's cwd (a stray json.py would run)
-        [sys.executable, "-P", "-c",
-         "from ccswap.cli import _retry_codex_reload; _retry_codex_reload()"],
-        cwd=paths.get_backup_root(),
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        start_new_session=True,  # outlives this command and its terminal
-    )
-
-
-def _retry_codex_reload() -> None:
-    """Entry point of the detached retry process."""
     from ccswap.codex import get_codex_home
-    from ccswap.codex_daemon import retry_pending
+    from ccswap.codex_daemon import spawn_watcher
 
-    retry_pending(get_codex_home(), paths.get_backup_root())
+    spawn_watcher(get_codex_home(), paths.get_backup_root())
 
 
 def _main(argv: list[str]) -> None:
@@ -3245,51 +3555,29 @@ def _main(argv: list[str]) -> None:
         _provider_command(registry.get(argv[0]), argv[1:])
         return
 
-    # `run` and `auto` keep their dedicated pre-dispatch parsers.
-    if argv and argv[0] == "run":
-        _run_command(argv[1:])
-        return  # only reachable in tests where exec/exit is mocked
     if argv and argv[0] in ("rc", "remote-control"):
         _rc_command(argv[0], argv[1:])
         return  # only reachable in tests where exec/exit is mocked
-    if argv and argv[0] == "hub":
-        _hub_command(argv[1:])
-        return
-    if argv and argv[0] == "guard":
-        _guard_command(argv[1:])
-        return
-    if argv and argv[0] == "auto":
-        _auto_command(argv[1:])
-        return  # only reachable in tests where sys.exit is mocked
-    if argv and argv[0] == "burn":
-        _burn_command(argv[1:])
-        return
-    if argv and argv[0] == "config":
-        _config_command(argv[1:])
-        return
-    if argv and argv[0] == "history":
-        _history_command(argv[1:])
-        return
-    if argv and argv[0] == "map":
-        _map_command(argv[1:])
-        return
-    if argv and argv[0] == "unmap":
-        _unmap_command(argv[1:])
-        return
-    if argv and argv[0] == "unclaimed":
-        _unclaimed_command(argv[1:])
-        return
-    if argv and argv[0] == "alias":
-        _alias_command(argv[1:])
-        return
-    if argv and argv[0] == "standby":
-        _standby_command(argv[1:])
-        return
-    if argv and argv[0] == "swap":
-        _swap_command(argv[1:])
-        return
-    if argv and argv[0] == "move":
-        _move_command(argv[1:])
+    # Verbs with their own parser.
+    commands = {
+        "run": _run_command,
+        "auto": _auto_command,
+        "hub": _hub_command,
+        "keeper": _keeper_command,
+        "guard": _guard_command,
+        "burn": _burn_command,
+        "config": _config_command,
+        "history": _history_command,
+        "map": _map_command,
+        "unmap": _unmap_command,
+        "unclaimed": _unclaimed_command,
+        "alias": _alias_command,
+        "standby": _standby_command,
+        "swap": _swap_command,
+        "move": _move_command,
+    }
+    if argv and argv[0] in commands:
+        commands[argv[0]](argv[1:])
         return
 
     # Bare `cswap` in an interactive terminal opens the TUI dashboard (like
@@ -3340,6 +3628,7 @@ Commands:
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
   %(prog)s codex <command>            manage Codex CLI accounts
   %(prog)s agy <command>              manage Antigravity accounts
+  %(prog)s grok <command>             manage Grok CLI accounts
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s burn [status|sync|...]     rank expiring peers and sync T3 default model
   %(prog)s hub install | serve | key  serve usage to T3 Code as a CLIProxyAPI hub
@@ -3351,7 +3640,7 @@ Commands:
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
-  %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
+  %(prog)s tui [--auto]               interactive dashboard (--auto: auto-switch view, LIVE)
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app
   %(prog)s menubar --install-service  keep the menu bar running via launchd
@@ -3416,10 +3705,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         default="all",
         metavar="{" + ",".join([*registry.PROVIDERS, "all"]) + "}",
         help=(
-            "Which provider 'list' covers. 'all' (default) merges Claude Code "
-            "and Codex with Antigravity; 'claude', 'codex' or 'agy' restricts to one. In --json mode a "
+            "Which provider 'list' covers. 'all' (default) merges every "
+            "registered provider; naming one restricts to it. In --json mode a "
             "single provider emits that provider's bare payload; 'all' nests "
-            "them under 'claude'/'codex'/'agy' keys."
+            "them under each provider's key."
         ),
     )
     parser.add_argument(
@@ -3635,6 +3924,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         action="store_true",
         help=argparse.SUPPRESS,
     )
+    # `ccswap tui --auto`. Not in the mutually-exclusive group: it modifies --tui.
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        dest="tui_auto",
+        help=argparse.SUPPRESS,
+    )
     group.add_argument(
         "--watch",
         action="store_true",
@@ -3715,6 +4011,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
     if args.sort and not args.list:
         parser.error("--sort can only be used with 'list'")
+
+    if args.tui_auto and not args.tui:
+        parser.error("--auto can only be used with 'tui'")
 
     if args.usable_first:
         if not args.list:
@@ -3861,7 +4160,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 args.switch_to, json_output=args.json, force=args.force
             )
         elif args.status:
-            payload = switcher.status(json_output=args.json)
+            with _sigterm_saves_renewals():
+                payload = switcher.status(json_output=args.json)
         elif args.purge:
             switcher.purge()
         elif args.export:
@@ -3879,7 +4179,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         elif args.tui:
             from ccswap.tui import run as tui_run
 
-            sys.exit(tui_run(switcher, mouse=not args.no_mouse))
+            sys.exit(tui_run(
+                switcher,
+                start="auto" if args.tui_auto else "dashboard",
+                mouse=not args.no_mouse,
+            ))
         elif args.watch:
             from ccswap.tui import run as tui_run
 

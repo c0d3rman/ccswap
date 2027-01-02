@@ -43,6 +43,7 @@ from typing import TYPE_CHECKING, Any
 
 from ccswap.exceptions import ClaudeSwitchError
 from ccswap.locking import FileLock
+from ccswap.pace import iso_utc
 
 try:  # POSIX only; on Windows credit keys list fine but refuse to run.
     import fcntl
@@ -486,7 +487,7 @@ def _iso(epoch_s: float) -> str:
     # Keep milliseconds when there are any: OpenCode message times carry them, and evidence
     # from the same second must still order correctly.
     spec = "seconds" if float(epoch_s).is_integer() else "milliseconds"
-    return datetime.fromtimestamp(epoch_s, tz=timezone.utc).isoformat(timespec=spec).replace("+00:00", "Z")
+    return iso_utc(epoch_s, spec)
 
 
 def _parse_iso(value: object) -> float | None:
@@ -720,6 +721,8 @@ def default_prober(key: str) -> tuple[int, str]:
     import urllib.error
     import urllib.request
 
+    from ccswap import oauth
+
     body = json.dumps(
         {
             "contents": [{"parts": [{"text": "Reply with OK"}]}],
@@ -739,7 +742,7 @@ def default_prober(key: str) -> tuple[int, str]:
     except Exception:  # noqa: BLE001 - fall back to the system store
         ctx = ssl.create_default_context()
     try:
-        with urllib.request.urlopen(req, timeout=PROBE_TIMEOUT_S, context=ctx) as resp:
+        with oauth.open_no_redirect(req, timeout=PROBE_TIMEOUT_S, context=ctx) as resp:
             return int(resp.status), resp.read(8192).decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         try:
@@ -842,12 +845,6 @@ class GeminiCreditKeys:
             if not isinstance(key_id, str) or not _KEY_ID_RE.match(key_id) or not isinstance(row, dict):
                 raise GeminiCreditError("Invalid credit-key registry")
         return doc
-
-    def has_keys(self) -> bool:
-        try:
-            return bool(self.registry()["keys"])
-        except Exception:  # noqa: BLE001 - a broken registry is "no usable keys"
-            return False
 
     def ordered_ids(self, reg: Mapping[str, Any] | None = None) -> list[str]:
         keys = (reg or self.registry())["keys"]

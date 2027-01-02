@@ -46,12 +46,6 @@ _UNSET = object()
 _cache: object | str | None = _UNSET
 
 
-def _reset_cache() -> None:
-    """Test helper: forget any cached detection result."""
-    global _cache
-    _cache = _UNSET
-
-
 def _parse_osc11(reply: bytes) -> tuple[float, float, float] | None:
     """Parse an OSC 11 reply into (r, g, b) each normalised to 0..1."""
     m = _RGB.search(reply)
@@ -173,16 +167,16 @@ def cli_should_probe(argv: list[str], *, colors_enabled: bool) -> bool:
 
     False when colors are off (nothing will render the theme anyway), when
     the first token is ``run`` (execs a child that takes over the terminal),
-    when the command is ``codex run`` or ``claude run``, or when ``--json`` is present (the OSC
+    when the command is ``codex run``, ``codex resume`` or ``claude run``, or when ``--json`` is present (the OSC
     query must never precede machine-readable output on stdout).
     """
     if not colors_enabled:
         return False
     if argv and argv[0] in ("run", "rc", "remote-control"):
         return False
-    if argv[:1] in (["codex"], ["claude"], ["agy"], ["opencode-ultra"]) and next(
+    if argv[:1] in (["codex"], ["claude"], ["agy"], ["opencode-ultra"], ["grok"]) and next(
         (arg for arg in argv[1:] if not arg.startswith("-")), None
-    ) in ("run", "export-cred"):
+    ) in ("run", "resume", "export-cred"):
         return False
     if "--json" in argv:
         return False

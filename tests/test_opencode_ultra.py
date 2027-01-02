@@ -23,6 +23,7 @@ try:
 except ImportError:  # Windows
     pytest.skip("OpenCode Ultra is POSIX-only", allow_module_level=True)
 
+from ccswap.exceptions import ClaudeSwitchError
 from ccswap import cli, providers
 from ccswap.appearance import cli_should_probe
 from ccswap.notify import EventNotifier
@@ -1778,6 +1779,14 @@ def test_unreadable_sidecar_blocks_selection_and_merge(temp_home):
     assert sidecar.read_text(encoding="utf-8") == '{"id": "keep"}\n'
 
 
+def test_usage_rows_whose_data_is_not_an_object_are_ignored(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user1@gmail.com", "sub-1")
+    assert switcher.record_usage("1", [{"id": "m-1", "data": "[]"}])["added"] == 1
+    switcher._write_text(switcher.sidecar_usage_path("1"), '{"id": "m-2", "data": "[]"}\n')
+    switcher._scan_account_usage("1", switcher._roster()["accounts"]["1"], persist_updates=False)
+
+
 def test_run_path_persists_a_new_402(temp_home, tmp_path, monkeypatch):
     import ccswap.opencode_ultra as mod
 
@@ -2515,6 +2524,16 @@ def test_remove_refuses_when_the_slot_changes_during_the_prompt(temp_home, monke
     with pytest.raises(OpenCodeUltraError, match="changed while confirming"):
         switcher.remove_account("1")
     assert switcher._roster()["accounts"]["1"]["email"] == "user2@gmail.com"
+
+
+def test_remove_refuses_an_account_the_dialog_did_not_name(temp_home):
+    switcher = OpenCodeUltraAccountSwitcher()
+    _seed_enrolled_account(switcher, "1", "user2@gmail.com", "sub-2")
+    with pytest.raises(ClaudeSwitchError, match="another account"):
+        switcher.remove_account("1", assume_yes=True, shown={"email": "user1@gmail.com"})
+    assert "1" in switcher._roster()["accounts"]
+    switcher.remove_account("1", assume_yes=True, shown={"email": "user2@gmail.com"})
+    assert switcher._roster()["accounts"] == {}
 
 
 def test_unopenable_credential_db_raises_a_clean_error(temp_home, monkeypatch):

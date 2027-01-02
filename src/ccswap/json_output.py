@@ -9,9 +9,9 @@ the single ``json.dumps`` (see cli.py).
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
 
 from ccswap import oauth, pace, subscription
+from ccswap.exceptions import SwitchError, TargetSlotError
 from ccswap.poll_policy import parse_reset_ts
 
 # Bump only on a breaking change to any payload shape. Scripts key off this.
@@ -81,9 +81,7 @@ def _pace_fields(entry: dict, fetched_at: float | None) -> dict:
     }
     eta = pace.projected_exhaustion_ts(result, fetched_at=fetched_at)
     if eta is not None:
-        out["projectedExhaustionAt"] = (
-            datetime.fromtimestamp(eta, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-        )
+        out["projectedExhaustionAt"] = pace.iso_utc(eta)
     will_last = pace.will_last_to_reset(result)
     if will_last is not None:
         out["willLastToReset"] = will_last
@@ -484,18 +482,10 @@ def usage_freshness_fields(
     ``lastGoodFetchedAt``/``lastGoodAgeSeconds`` for null-``usage`` rows."""
     if fetched_at is None:
         return {}
-    fields: dict = {"usageFetchedAt": _timestamp(fetched_at)}
+    fields: dict = {"usageFetchedAt": pace.iso_utc(fetched_at)}
     if age_s is not None:
         fields["usageAgeSeconds"] = round(age_s, 1)
     return fields
-
-
-def _timestamp(epoch_s: float) -> str:
-    return (
-        datetime.fromtimestamp(epoch_s, tz=timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
 
 
 def usage_failure_fields(
@@ -510,7 +500,7 @@ def usage_failure_fields(
         return {}
     out = {"usageError": last_error}
     if backoff_until is not None:
-        out["usageRetryAt"] = _timestamp(backoff_until)
+        out["usageRetryAt"] = pace.iso_utc(backoff_until)
     return out
 
 
@@ -529,7 +519,7 @@ def usage_schedule_fields(
         ("usageBackoffUntil", backoff_until),
     ):
         if epoch_s is not None:
-            out[key] = _timestamp(epoch_s)
+            out[key] = pace.iso_utc(epoch_s)
     return out
 
 
@@ -568,7 +558,7 @@ def subscription_plan_fields(record: dict) -> dict:
     if isinstance(name, str) and name:
         fields["planDisplayName"] = name
     fields["expired"] = subscription.is_expired(plan)
-    fields["fetchedAt"] = _timestamp(record["fetchedAt"])
+    fields["fetchedAt"] = pace.iso_utc(record["fetchedAt"])
     return fields
 
 
@@ -633,7 +623,7 @@ def account_row(
         unused = use_plan["unused_pct"]
         row["usePlan"] = {
             "state": use_plan["state"],
-            "until": None if until is None else _timestamp(until),
+            "until": None if until is None else pace.iso_utc(until),
             "unusedPct": None if unused is None else round(unused, 1),
         }
     row.update(usage_extra)
@@ -703,7 +693,9 @@ def provider_entry(spec, section: dict | None, error: str | None = None) -> dict
 
 def error_envelope(exc: Exception) -> dict:
     """The structured error payload emitted on a handled ClaudeSwitchError."""
+    # ``error.type`` is a contract: a TargetSlotError stays the SwitchError it is.
+    kind = SwitchError if isinstance(exc, TargetSlotError) else type(exc)
     return {
         "schemaVersion": SCHEMA_VERSION,
-        "error": {"type": type(exc).__name__, "message": str(exc)},
+        "error": {"type": kind.__name__, "message": str(exc)},
     }

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import sys
@@ -13,6 +12,7 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ccswap.exceptions import ClaudeSwitchError
 from ccswap.fsutil import atomic_write_text
 from ccswap.usage_store import UsageEntry
 
@@ -77,51 +77,6 @@ class Platform(Enum):
         return cls.UNKNOWN
 
 
-@dataclass
-class AccountInfo:
-    """Information about a managed account."""
-
-    email: str
-    uuid: str
-    organization_uuid: str
-    organization_name: str
-    added: str
-    number: int
-
-    @property
-    def is_organization(self) -> bool:
-        """Whether this is an organization account."""
-        return bool(self.organization_uuid)
-
-    @property
-    def display_label(self) -> str:
-        """Display label: 'email [OrgName]' or 'email [personal]'."""
-        tag = self.organization_name if self.organization_name else "personal"
-        return f"{self.email} [{tag}]"
-
-    @classmethod
-    def from_dict(cls, number: int, data: dict) -> AccountInfo:
-        """Create AccountInfo from dictionary."""
-        return cls(
-            email=data.get("email", ""),
-            uuid=data.get("uuid", ""),
-            organization_uuid=data.get("organizationUuid", "") or "",
-            organization_name=data.get("organizationName", "") or "",
-            added=data.get("added", ""),
-            number=number,
-        )
-
-    def to_dict(self) -> dict:
-        """Convert to dictionary for JSON serialization."""
-        return {
-            "email": self.email,
-            "uuid": self.uuid,
-            "organizationUuid": self.organization_uuid,
-            "organizationName": self.organization_name,
-            "added": self.added,
-        }
-
-
 def org_tag_shown(mode: str, email: str, emails: Sequence[str]) -> bool:
     """Whether a per-account listing draws ``email``'s org tag under ``ui.orgTag``.
 
@@ -163,11 +118,39 @@ class AccountSnapshot:
     #: The account's use-plan label (``use_plan.use_plans``: ``state``,
     #: ``until``, ``unused_pct``, ``why``), or None when it has none.
     use_plan: dict | None = None
+    #: The account id the account list records for the slot, "" for none.
+    account_uuid: str = ""
+    #: Fingerprint of the access token in the credential this snapshot read
+    #: (``oauth.access_token_fingerprint``). None where it is not tracked.
+    access_token_fp: str | None = None
+
+    @property
+    def row(self) -> dict:
+        """The fields of an account list row that say whose login it is."""
+        return {
+            "email": self.email,
+            "organizationName": self.org_name,
+            "organizationUuid": self.org_uuid,
+            "uuid": self.account_uuid,
+        }
 
     @property
     def display_tag(self) -> str:
         """Org tag for display: the org name, or 'personal'."""
         return self.org_name if self.org_name else "personal"
+
+
+def check_shown(shown: dict | None, number: str, email: str, org_uuid: str = "") -> None:
+    """Refuse when slot ``number`` is not the ``AccountSnapshot.row`` a dialog named."""
+    if shown is None or (
+        (shown.get("email") or "") == email
+        and (shown.get("organizationUuid") or "") == org_uuid
+    ):
+        return
+    raise ClaudeSwitchError(
+        f"Slot {number} now holds another account ({email}) than the one you were "
+        f"asked about ({shown.get('email') or 'none'}). Nothing was changed; try again."
+    )
 
 
 @dataclass(frozen=True)

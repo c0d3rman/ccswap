@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -9,19 +10,17 @@ import math
 import os
 import re
 import shutil
-import socket
-import ssl
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
+import urllib  # its network submodules load on first use, to keep `ccswap statusline` fast
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 import ccswap
 from ccswap import exit_guard
+from ccswap.pace import iso_utc
 from ccswap.printer import warning as print_warning
 
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
@@ -68,17 +67,45 @@ RESET_GRANTS_INTERVAL_S = 6 * 3600
 
 _logger = logging.getLogger("ccswap")
 
-# Refresh failures that happen before any byte of the request is written: the
-# name did not resolve, the connection was refused, or the TLS handshake
-# rejected the certificate.
-_NEVER_SENT = (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)
-
 # The token endpoint's error codes (RFC 6749 section 5.2). A refresh failure
 # is logged with one of these or as unrecognised, never with the reply text.
 _OAUTH_ERROR_CODES = frozenset({
     "invalid_request", "invalid_client", "invalid_grant",
     "unauthorized_client", "unsupported_grant_type", "invalid_scope",
 })
+
+
+def _build_no_redirect_opener(*handlers) -> urllib.request.OpenerDirector:
+    """urllib's default opener (proxies included) minus the redirect step."""
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None  # urllib then raises the 3xx as an HTTPError
+
+    return urllib.request.build_opener(NoRedirect, *handlers)
+
+
+# Built at the first request, as urllib builds its own, so an injected
+# truststore is already in place.
+_no_redirect_opener = functools.cache(_build_no_redirect_opener)
+
+
+def open_no_redirect(req: urllib.request.Request, timeout: float, *, context=None):
+    """``urlopen`` for a request that carries a credential: a redirect is an
+    ``HTTPError`` with the 3xx status, and no second request is made.
+
+    urllib would copy the credential to the address a redirect names and hand
+    that address's reply back as the endpoint's own: a 401 or ``invalid_grant``
+    from there would mark a working login dead, and a token would be stored.
+    """
+    import urllib.request
+
+    opener = (
+        _no_redirect_opener() if context is None
+        else _build_no_redirect_opener(urllib.request.HTTPSHandler(context=context))
+    )
+    return opener.open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -179,11 +206,7 @@ def login_expires_at_iso(credentials: str) -> str | None:
     value = _refresh_token_expires_at_ms(credentials)
     if value is None:
         return None
-    return (
-        datetime.fromtimestamp(value / 1000, tz=timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
+    return iso_utc(value / 1000)
 
 
 def login_expires_at_epoch(credentials: str) -> float | None:
@@ -300,6 +323,10 @@ class RefreshOutcome:
     # tell the user what to do next must not promise a stash that never
     # happened.
     stashed: bool = False
+    # A ``transient`` that is a network-layer failure with no HTTP answer, so
+    # it says nothing about the token. The same rule as the usage path's
+    # ``"network"`` kind: a timeout or a TLS refusal is not marked.
+    offline: bool = False
 
 
 def try_refresh_oauth_credentials(
@@ -311,6 +338,11 @@ def try_refresh_oauth_credentials(
     processes contend for should pass a budget comfortably inside the
     contenders' acquire timeout (see ``_fetch_active_usage``).
     """
+    import socket
+    import ssl
+    import urllib.error
+    import urllib.request
+
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
     # genuinely missing the field. An unparseable or non-dict blob is more
@@ -345,7 +377,7 @@ def try_refresh_oauth_credentials(
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with open_no_redirect(req, timeout=timeout_s) as resp:
             resp_data = json.loads(resp.read().decode())
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -418,8 +450,12 @@ def try_refresh_oauth_credentials(
         # reading the reply arrives unwrapped, below.
         reason = e.reason
         what = "URLError" if isinstance(reason, str) else type(reason).__name__
-        if isinstance(reason, (str, *_NEVER_SENT)):
-            # Nothing reached the server, so no grant can have been spent.
+        if isinstance(
+            reason, (str, socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)
+        ):
+            # Nothing reached the server (the name did not resolve, the
+            # connection was refused, or the TLS handshake rejected the
+            # certificate), so no grant can have been spent.
             # The ordinary offline case; it stays quiet.
             _logger.debug("OAuth refresh not sent: %s", what)
         else:
@@ -432,7 +468,9 @@ def try_refresh_oauth_credentials(
                 credential_fingerprint(credentials)[:19],
                 what,
             )
-        return RefreshOutcome(None, "transient")
+        return RefreshOutcome(
+            None, "transient", offline=_classify_usage_error(e)[0] == "network"
+        )
     except Exception as e:
         # The request went out and no usable reply came back: a timeout or
         # reset while waiting, or a reply that could not be read. The type
@@ -490,11 +528,6 @@ def _parse_token_account(resp_data: dict) -> dict | None:
     }
 
 
-def refresh_oauth_credentials(credentials: str) -> str | None:
-    """Refresh an OAuth access token; None on any failure (see RefreshOutcome)."""
-    return try_refresh_oauth_credentials(credentials).credentials
-
-
 def fetch_oauth_profile(access_token: str) -> dict | None:
     """Resolve an OAuth access token to its account identity, or None.
 
@@ -512,6 +545,9 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     evidence is sufficient for each decision. Must not be called while any
     credential/config lock is held (network under locks is forbidden).
     """
+    import urllib.error
+    import urllib.request
+
     url = "https://api.anthropic.com/api/oauth/profile"
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -520,7 +556,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     }
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -690,6 +726,9 @@ def request_usage_data(
     :func:`_log_usage_request`); ``slot`` is the account number it names.
     ``reset_grants`` also asks for banked limit resets, as the installed
     Claude Code does; without an installed Claude Code it is ignored."""
+    import urllib.error
+    import urllib.request
+
     url = "https://api.anthropic.com/api/oauth/usage"
     user_agent = ccswap.USER_AGENT
     version = claude_code_version() if reset_grants else None
@@ -704,7 +743,7 @@ def request_usage_data(
     req = urllib.request.Request(url, headers=headers)
     outcome, resp_headers = "?", None
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             resp_headers = resp.headers
             data = json.loads(resp.read().decode())
         outcome = "http-200"
@@ -896,8 +935,11 @@ def request_usage_via_probe(access_token: str) -> dict:
     re-raises like any other error, so it stays an ``http-429`` failure
     with its Retry-After.
     """
+    import urllib.error
+    import urllib.request
+
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, USAGE_PROBE_MODEL), timeout=10
         ) as resp:
             return parse_unified_ratelimit_headers(resp.headers)
@@ -918,6 +960,8 @@ def request_usage_via_probe(access_token: str) -> dict:
 
 def _probe_request(access_token: str, model: str) -> urllib.request.Request:
     """A 1-output-token ``/v1/messages`` request to ``model``."""
+    import urllib.request
+
     body = json.dumps({
         "model": model,
         "max_tokens": 1,
@@ -1019,8 +1063,11 @@ def _probe_scoped_limit(
     (:func:`_scoped_limit_from_headers`). Anything else (a bare 429, no
     access to the model, a network error) says nothing about it: None.
     """
+    import urllib.error
+    import urllib.request
+
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, model), timeout=10
         ) as resp:
             return _scoped_limit_from_headers(resp.headers, prefix, None, now)
@@ -1233,6 +1280,9 @@ def _classify_usage_error(e: Exception) -> tuple[str, float | None]:
     ``retry_after_s`` is the parsed ``Retry-After`` header when the server sent
     one (seconds form only — the HTTP-date form is rare enough to ignore).
     """
+    import ssl
+    import urllib.error
+
     if isinstance(e, urllib.error.HTTPError):
         retry_after = None
         raw = e.headers.get("Retry-After") if e.headers else None
@@ -1329,14 +1379,17 @@ def build_usage_result(data: dict) -> dict | None:
                 utilization = float(used_credits) / float(monthly_limit) * 100
             except (TypeError, ValueError):
                 pass
-        if used_credits is not None and monthly_limit is not None and utilization is not None:
+        unlimited = monthly_limit is None
+        if used_credits is not None and (unlimited or utilization is not None):
             try:
                 spend_entry: dict = {
                     "used": float(used_credits) / 100,
-                    "limit": float(monthly_limit) / 100,
-                    "pct": float(utilization),
+                    "limit": None if unlimited else float(monthly_limit) / 100,
+                    "pct": None if unlimited else float(utilization),
                     "currency": eu.get("currency", "USD"),
                 }
+                if unlimited:
+                    spend_entry["unlimited"] = True
                 if eu.get("resets_at"):
                     spend_entry["resets_at"] = eu["resets_at"]
                     spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
@@ -1345,23 +1398,6 @@ def build_usage_result(data: dict) -> dict | None:
                 result["spend"] = spend_entry
             except (TypeError, ValueError) as e:
                 _logger.debug("extra_usage parse failed: %r", e)
-        elif used_credits is not None and monthly_limit is None:
-            try:
-                spend_entry = {
-                    "used": float(used_credits) / 100,
-                    "limit": None,
-                    "pct": None,
-                    "currency": eu.get("currency", "USD"),
-                    "unlimited": True,
-                }
-                if eu.get("resets_at"):
-                    spend_entry["resets_at"] = eu["resets_at"]
-                    spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
-                if eu.get("spend_limit_reached") is True:
-                    spend_entry["limit_reached"] = True
-                result["spend"] = spend_entry
-            except (TypeError, ValueError) as e:
-                _logger.debug("extra_usage unlimited parse failed: %r", e)
     elif isinstance(eu, dict) and eu.get("is_enabled") is False:
         reason = eu.get("disabled_reason")
         user_disabled = eu.get("user_disabled") is True
@@ -1623,17 +1659,6 @@ class UsageOutcome:
     struck_fp: str | None = None
 
 
-def fetch_usage(access_token: str) -> dict | None:
-    """Fetch 5-hour and 7-day utilization from the Anthropic usage API."""
-    try:
-        data = request_usage_data(access_token)
-        return build_usage_result(data)
-    except Exception as e:
-        kind, _ = _classify_usage_error(e)
-        _log_usage_failure("", e, kind)
-        return None
-
-
 # Refresh refusals that keep their own kind in the outcome instead of the
 # generic "refresh-failed": each has its own note (``ERROR_NOTES``) and none is
 # a verdict on the token. `consume-busy` is another gate holding the slot;
@@ -1682,6 +1707,8 @@ def try_fetch_usage_for_account(
     asks. ``reset_asks_path`` records each ask, answered or not, so every
     process sharing it paces failed asks too.
     """
+    import urllib.error
+
     context = f"for account {account_num}"  # no email: paste-safe for public issues
     oauth = extract_oauth_data(credentials)
     access_token = oauth.get("accessToken") if oauth else None
@@ -1950,19 +1977,6 @@ def carry_banked_resets(usage: dict, previous: object) -> dict:
     if not isinstance(previous, dict) or "reset_credits_checked_at" in usage:
         return usage
     return {**usage, **{k: previous[k] for k in BANKED_RESET_KEYS if k in previous}}
-
-
-def fetch_usage_for_account(
-    account_num: str,
-    email: str,
-    credentials: str,
-    is_active: bool,
-    persist_credentials: Callable[[str, str, str], None] | None = None,
-) -> dict | None:
-    """Usage dict or None (see try_fetch_usage_for_account for the cause)."""
-    return try_fetch_usage_for_account(
-        account_num, email, credentials, is_active, persist_credentials
-    ).usage
 
 
 def _persist(

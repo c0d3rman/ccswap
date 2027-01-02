@@ -21,7 +21,9 @@ class UsageProvider(Protocol):
 
     def add_account(self) -> None: ...  # capture the current native login
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None: ...
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None: ...
 
 
 class SwitchingProvider(UsageProvider, Protocol):
@@ -92,6 +94,12 @@ def _opencode_ultra(debug: bool = False) -> UsageProvider:
     return OpenCodeUltraAccountSwitcher(debug=debug)
 
 
+def _grok(debug: bool = False) -> UsageProvider:
+    from ccswap.grok import GrokAccountSwitcher
+
+    return GrokAccountSwitcher(debug=debug)
+
+
 def _codex_cli(argv: list[str]) -> None:
     from ccswap.cli import _codex_command
 
@@ -149,6 +157,12 @@ PROVIDERS: dict[str, ProviderSpec] = {
         Capabilities(switch=False, disable=True, standby=True, session_mode=True, interactive_add=True),
         _opencode_ultra,
         _opencode_ultra_cli,
+    ),
+    "grok": ProviderSpec(
+        "grok",
+        "Grok",
+        Capabilities(restart_after_switch=True),
+        _grok,
     ),
 }
 

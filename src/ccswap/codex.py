@@ -24,7 +24,6 @@ import time
 import tomllib
 import uuid
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -41,9 +40,10 @@ from ccswap.exceptions import (
     AccountNotFoundError, ClaudeSwitchError, ConfigError, LockError, SessionError,
     SwitchError, ValidationError,
 )
+from ccswap.fsutil import stat_stamp
 from ccswap.json_output import SCHEMA_VERSION, USAGE_API_KEY, usage_row_fields
 from ccswap.locking import FileLock
-from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.models import AccountSnapshot, AccountsSnapshot, check_shown, get_timestamp
 from ccswap.oauth import account_headroom, format_reset, relevant_windows
 from ccswap.paths import get_backup_root
 from ccswap.poll_policy import parse_reset_ts, reset_sort_key
@@ -55,6 +55,22 @@ from ccswap.usage_store import SERVE_TTL_S, UsageEntry
 
 if TYPE_CHECKING:
     from ccswap.codex_session import Custody, ReconcileResult
+
+
+# Freshness for an account close to its switch line. Under the default
+# 60-second auto interval, so every tick there gets a new reading.
+URGENT_TTL_S = 45.0
+
+# A poller's pause between passes over a slot that a session holds or whose
+# reading could not be fetched (snapshot_due_at).
+SLOT_RECHECK_S = 30.0
+
+
+def _would_drop_refresh_token(live: dict, saved: dict | None) -> bool:
+    tokens = live.get("tokens")
+    stored = (saved or {}).get("tokens")
+    return (isinstance(tokens, dict) and not tokens.get("refresh_token")
+            and isinstance(stored, dict) and bool(stored.get("refresh_token")))
 
 
 def _codex_restart_hint(daemon: str | None = None) -> str:
@@ -73,10 +89,8 @@ def _codex_restart_hint(daemon: str | None = None) -> str:
     if daemon == cd.SKIPPED_SESSIONS:
         return ("Codex is running, so its background server was left alone and "
                 "still uses the previous account (it may also write that login "
-                "back). ccswap restarts it once no Codex session is left: on "
-                "its own while the ccswap window, 'ccswap codex auto' or the "
-                "menu bar is open, else with the next ccswap command. Or quit "
-                f"Codex and run '{cd.RESTART_COMMAND}'.")
+                "back). ccswap restarts it as soon as no Codex session is left. "
+                f"To carry on with the selected account, quit Codex and run '{cd.RESUME_COMMAND}'.")
     if daemon == cd.FAILED:
         return ("Couldn't restart Codex's background server; run "
                 f"'{cd.RESTART_COMMAND}' to use the selected account.")
@@ -119,8 +133,16 @@ def get_codex_home() -> Path:
     return Path.home() / ".codex"
 
 
-def _timestamp() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def _print_window(label: str, window: object, mode) -> None:
+    """Print one quota window with its reset countdown; nothing when it is absent."""
+    if not isinstance(window, dict):
+        return
+    line = f"  {label}: {mode.label(window.get('pct'))}"
+    resets_at = window.get("resets_at")
+    if isinstance(resets_at, str) and resets_at:
+        countdown, clock = format_reset(resets_at)
+        line += f" · resets in {countdown} ({clock})"
+    print(line)
 
 
 def _decode_jwt_payload(token: object) -> dict[str, Any]:
@@ -231,14 +253,14 @@ class CodexAccountSwitcher:
     def _read_sequence(self) -> dict[str, Any]:
         data = self._read_json(self.sequence_file)
         if data is None:
-            return {"activeAccountNumber": None, "lastUpdated": _timestamp(), "accounts": {}}
+            return {"activeAccountNumber": None, "lastUpdated": get_timestamp(), "accounts": {}}
         accounts = data.get("accounts")
         if not isinstance(accounts, dict):
             raise ConfigError(f"Invalid Codex account metadata in {self.sequence_file}")
         return data
 
     def _write_sequence(self, data: dict[str, Any]) -> None:
-        data["lastUpdated"] = _timestamp()
+        data["lastUpdated"] = get_timestamp()
         self._write_json(self.sequence_file, data)
 
     def managed_accounts(self) -> dict[str, dict[str, Any]]:
@@ -333,7 +355,7 @@ class CodexAccountSwitcher:
                 return "", "", mode
         return email, account_id, mode
 
-    def _account_plan(self, number: str, account: dict[str, Any], active: str | None) -> str:
+    def _account_plan(self, number: str, account: dict[str, Any]) -> str:
         """Read the effective token's plan without refreshing or capturing."""
         from ccswap.codex_session import sessions_absent
 
@@ -583,6 +605,9 @@ class CodexAccountSwitcher:
 
             for guarded in dict.fromkeys([n for n in (existing, number) if n in data["accounts"]]):
                 self._guard_session_slot(guarded)
+            if occupant and _would_drop_refresh_token(live_auth, self._read_account_auth(number)):
+                print("Kept the saved Codex login with its refresh token")
+                return
             home = slot_home(self, number) if occupant else None
             sessions = self.backup_dir / "codex" / "sessions"
             retained = ([path for path in sessions.iterdir() if path.name.startswith(f"{number}-")]
@@ -636,7 +661,7 @@ class CodexAccountSwitcher:
                 "accountId": account_id,
                 "authMode": mode,
                 "planType": plan_type,
-                "added": _timestamp(),
+                "added": get_timestamp(),
                 "usageGeneration": uuid.uuid4().hex,
                 **standby,
             }
@@ -645,11 +670,14 @@ class CodexAccountSwitcher:
             self._usage_cache.pop(number, None)
         print(f"Added Codex Account {number}: {email}")
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None:
         with FileLock(self.lock_file), FileLock(self.provider_dir / ".usage.lock"):
             data = self._read_sequence()
             number = self._resolve(identifier, data)
             account = data["accounts"][number]
+            check_shown(shown, number, account.get("email", ""), account.get("accountId", ""))
             self._guard_session_slot(number)
             before = self._switch_slot_snapshot(number)
             if not assume_yes:
@@ -769,13 +797,14 @@ class CodexAccountSwitcher:
         result = self._switch_to(identifier, json_output, force, reload_daemon=reload_daemon)
         if result.get("reason") != "already-active" or not reload_daemon:
             return result
-        from ccswap.codex_daemon import read_pending, reload_after_switch
+        from ccswap.codex_daemon import read_pending, reload_after_switch, spawn_watcher
 
         if read_pending(self.backup_dir, self.codex_home) is None:
             return result
         if not json_output:
             print(dimmed("Checking Codex's background server..."), flush=True)
         daemon = reload_after_switch(self.codex_home, self.backup_dir)
+        spawn_watcher(self.codex_home, self.backup_dir)
         result.update(daemon=daemon, note=_codex_restart_hint(daemon))
         if not json_output:
             print(result["note"])
@@ -816,6 +845,9 @@ class CodexAccountSwitcher:
                 writes = []
                 for slot in outgoing:
                     h, stored, manifest = before[slot]
+                    if (_would_drop_refresh_token(original_auth, stored)
+                            or _would_drop_refresh_token(original_auth, h)):
+                        continue
                     if manifest is None:
                         if original_auth != stored:
                             writes.append(slot)
@@ -906,11 +938,16 @@ class CodexAccountSwitcher:
                         and self._read_json(self.auth_file) in (auth, original_auth)):
                     self._write_json(self.auth_file, original_auth)
                 raise
-        from ccswap.codex_daemon import PENDING, reload_after_switch
+        from ccswap.codex_daemon import (
+            PENDING, reload_after_switch, remember_server_login, spawn_watcher,
+        )
         from ccswap.logging_config import log_switch
 
         if current != number:
             log_switch(self.backup_dir, "codex", current, number)
+        if current:
+            remember_server_login(self.backup_dir, self.codex_home, current,
+                                  data["accounts"][current].get("email", ""))
         if not json_output:
             print(f"Switched to Codex Account {number}: {target['email']}")
         if reload_daemon:
@@ -918,6 +955,8 @@ class CodexAccountSwitcher:
                 print(dimmed("Checking Codex's background server..."), flush=True)
             # Outside the store lock: the checks and restart can take a while.
             daemon = reload_after_switch(self.codex_home, self.backup_dir)
+            # Skipped for a running session: finish it the moment that exits.
+            spawn_watcher(self.codex_home, self.backup_dir)
         else:
             daemon = PENDING
         hint = _codex_restart_hint(daemon)
@@ -1288,7 +1327,7 @@ class CodexAccountSwitcher:
         data = self._read_sequence()
         number = self.current_account_number()
         account = data["accounts"].get(number) if number else None
-        plan_type = self._account_plan(number, account, number) if account else ""
+        plan_type = self._account_plan(number, account) if account else ""
         payload = {
             "provider": "codex",
             "activeAccountNumber": int(number) if number else None,
@@ -1326,7 +1365,7 @@ class CodexAccountSwitcher:
         accounts = []
         keys: dict[int, float] = {}
         for number, account in sorted(data["accounts"].items(), key=lambda item: int(item[0])):
-            plan = self._account_plan(number, account, active)
+            plan = self._account_plan(number, account)
             entry = (UsageEntry(sentinel=USAGE_API_KEY) if account.get("authMode") == "api_key"
                      else read_usage(self.provider_dir, number, account, now))
             accounts.append(
@@ -1417,14 +1456,7 @@ class CodexAccountSwitcher:
                     ("seven_day", "7d"),
                     ("weekly", "Weekly"),
                 ):
-                    window = account["usage"].get(key)
-                    if isinstance(window, dict):
-                        line = f"  {label}: {mode.label(window.get('pct'))}"
-                        resets_at = window.get("resets_at")
-                        if isinstance(resets_at, str) and resets_at:
-                            countdown, clock = format_reset(resets_at)
-                            line += f" · resets in {countdown} ({clock})"
-                        print(line)
+                    _print_window(label, account["usage"].get(key), mode)
                 if reset_display and not reset_display.urgent:
                     print(f"  Resets: {reset_display.text}")
                 credits = account["usage"].get("credits")
@@ -1568,14 +1600,7 @@ class CodexAccountSwitcher:
         """Print available quota windows and banked resets with countdowns."""
         mode = load_ui_settings(self.backup_dir).effective_quota_display
         for key, label in (("five_hour", "5h"), ("weekly", "Weekly")):
-            window = usage.get(key)
-            if isinstance(window, dict):
-                line = f"  {label}: {mode.label(window.get('pct'))}"
-                resets_at = window.get("resets_at")
-                if isinstance(resets_at, str) and resets_at:
-                    countdown, clock = format_reset(resets_at)
-                    line += f" · resets in {countdown} ({clock})"
-                print(line)
+            _print_window(label, usage.get(key), mode)
         credits = usage.get("reset_credits")
         if isinstance(credits, dict) and isinstance(credits.get("available"), int):
             line = f"  Banked resets: {credits['available']}"
@@ -1664,7 +1689,11 @@ class CodexAccountSwitcher:
                 "Reset accepted but could not be confirmed; run 'ccswap codex usage' to check"
             )
 
-    def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
+    def accounts_snapshot(
+        self, fetch: set[str] | None = None, *, urgent: frozenset[str] = frozenset(),
+    ) -> AccountsSnapshot:
+        """``urgent`` accounts are re-read after ``URGENT_TTL_S`` instead of
+        ``SERVE_TTL_S``: the auto engine names those near their switch line."""
         data = self._usage_sequence()
         active = self.current_account_number()
         now = time.time()
@@ -1690,8 +1719,9 @@ class CodexAccountSwitcher:
                                      "reason": "Codex account store is busy"}
             auth = effective[number]["auth"]
             entry = self._usage_entry(
-                number, auth, number in eligible, now, is_active=number == active,
+                number, auth, number in eligible, now,
                 effective=effective[number], account=account,
+                ttl=URGENT_TTL_S if number in urgent else SERVE_TTL_S,
             )
             entries[number] = entry
             # Prefer the live token's plan; fall back to what was stored at add
@@ -1718,6 +1748,48 @@ class CodexAccountSwitcher:
         )
         return AccountsSnapshot(active_number=active, accounts=accounts, taken_at=time.time())
 
+    def snapshot_stamp(self) -> tuple:
+        """Change token for the files :meth:`accounts_snapshot` reads, session
+        homes and their run records included."""
+        try:
+            homes = sorted((self.provider_dir / "sessions").iterdir())
+        except OSError:
+            homes = []
+        return stat_stamp([
+            self.auth_file,
+            self.codex_home / "config.toml",
+            self.sequence_file,
+            self.credentials_dir,
+            self.provider_dir / "sessions",
+            *(path for home in homes
+              for path in (home / "auth.json", home / "config.toml",
+                           home / ".ccswap-session.json", home / "runs")),
+        ])
+
+    def snapshot_due_at(self, snapshot: AccountsSnapshot, *, store_only: bool = False) -> float:
+        """When :meth:`accounts_snapshot` is worth another pass although no file
+        changed: once a usage reading may be fetched or an engine sharing this
+        switcher fetched one, and after ``SLOT_RECHECK_S`` for a reading that
+        failed or a slot that can't be switched to, whose session may have
+        ended unrecorded.
+
+        A pass scans every process for each slot with a session home, so
+        nothing else asks for one."""
+        due = snapshot.taken_at + SERVE_TTL_S
+        recheck = snapshot.taken_at + SLOT_RECHECK_S
+        for acc in snapshot.accounts:
+            cached = self._usage_cache.get(acc.number)
+            if cached is not None and (cached.fetched_at, cached.last_error) != (
+                acc.usage.fetched_at, acc.usage.last_error
+            ):
+                return snapshot.taken_at
+            if not acc.switchable:
+                due = min(due, recheck)
+            if not store_only and acc.usage.sentinel is None:
+                expires = (acc.usage.fetched_at or 0.0) + SERVE_TTL_S
+                due = min(due, expires if expires > snapshot.taken_at else recheck)
+        return due
+
     def _usage_entry(
         self,
         number: str,
@@ -1725,9 +1797,9 @@ class CodexAccountSwitcher:
         eligible: bool,
         now: float,
         *,
-        is_active: bool,
         effective: dict[str, Any] | None = None,
         account: dict[str, Any] | None = None,
+        ttl: float = SERVE_TTL_S,
     ) -> UsageEntry:
         """Return a cached or freshly fetched Codex rate-limit measurement.
 
@@ -1749,7 +1821,7 @@ class CodexAccountSwitcher:
             and not isinstance(auth.get("tokens"), dict)
         ):
             entry = UsageEntry(sentinel=USAGE_API_KEY)
-        elif not eligible or (previous is not None and previous.fresh(now, SERVE_TTL_S)):
+        elif not eligible or (previous is not None and previous.fresh(now, ttl)):
             entry = previous or UsageEntry()
         else:
             error = None

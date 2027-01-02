@@ -13,12 +13,14 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import replace
 from functools import partial
 
 from textual.app import App, SystemCommand
 from textual.binding import Binding
 from textual.reactive import reactive
+from textual.screen import ModalScreen, Screen
 from textual.system_commands import SystemCommandsProvider
 from textual.worker import WorkerState
 
@@ -44,7 +46,7 @@ from ccswap.settings import (
     with_model_threshold,
 )
 from ccswap import providers as registry
-from ccswap.snapshot_source import account_identity
+from ccswap.snapshot_source import account_identity, unstamped
 from ccswap.switcher import ClaudeAccountSwitcher
 from ccswap.tui.autoview import AutoScreen
 from ccswap.tui.commands import AccountCommands, static_commands
@@ -58,6 +60,7 @@ from ccswap.tui.data import (
     format_duration,
     mask_email,
     mask_emails_in_text,
+    present_tag,
     run_action,
 )
 from ccswap.tui.overview import BREAKPOINTS, HeaderBar, tabs
@@ -102,10 +105,11 @@ class CswapApp(App):
     # Errors live beside snapshots, so an error-only publication can carry an
     # equal snapshot mapping. Always update ensures its fresh-dict assignment
     # still wakes mounted panels to replace "loading…" with the error line.
+    # Watchers draw it: a repaint of the app would be the whole screen again.
     snapshots: reactive[dict[str, AccountsSnapshot | None]] = reactive(
-        dict, always_update=True
+        dict, always_update=True, repaint=False
     )
-    refresh_status: reactive[str] = reactive("")
+    refresh_status: reactive[str] = reactive("", repaint=False)
     # Deliberately global: both provider switchers acquire the same lock file.
     # Separate busy flags could start two same-process actions whose distinct
     # file descriptors contend, recreating the lock-timeout/deadlock class the
@@ -142,22 +146,24 @@ class CswapApp(App):
             provider: SnapshotSource(provider_switcher)
             for provider, provider_switcher in self.switchers.items()
         }
-        self._start = start  # "dashboard" | "watch" (`cswap watch`)
+        # "dashboard" | "watch" (`ccswap watch`) | "auto" (`ccswap tui --auto`)
+        self._start = start
         self._detected = detected  # terminal background sensed pre-driver, or None
-        self.snapshots = {provider: None for provider in PROVIDERS}
-        self._store_only = {provider: False for provider in PROVIDERS}
-        self._full_next = {provider: False for provider in PROVIDERS}
+        self.snapshots = dict.fromkeys(PROVIDERS)
+        self._store_only = dict.fromkeys(PROVIDERS, False)
+        self._full_next = dict.fromkeys(PROVIDERS, False)
         # Refresh lanes and generations are provider-scoped: a slow Codex
         # request must neither suppress Claude fetching nor make one provider's
         # result eligible for the other's stale-result merge.
-        self._normal_refreshing = {provider: False for provider in PROVIDERS}
-        self._store_refreshing = {provider: False for provider in PROVIDERS}
-        self._normal_started_at: dict[str, float | None] = {
-            provider: None for provider in PROVIDERS
-        }
-        self._refresh_generation = {provider: 0 for provider in PROVIDERS}
-        self._applied_generation = {provider: 0 for provider in PROVIDERS}
-        self._last_refresh_error = {provider: "" for provider in PROVIDERS}
+        self._normal_refreshing = dict.fromkeys(PROVIDERS, False)
+        self._store_refreshing = dict.fromkeys(PROVIDERS, False)
+        self._normal_started_at: dict[str, float | None] = dict.fromkeys(PROVIDERS)
+        self._refresh_generation = dict.fromkeys(PROVIDERS, 0)
+        self._applied_generation = dict.fromkeys(PROVIDERS, 0)
+        self._last_refresh_error = dict.fromkeys(PROVIDERS, "")
+        # When a poll last found nothing for a pass to read (SnapshotSource.due):
+        # the snapshot shown is as good as one taken then.
+        self._checked_at = dict.fromkeys(PROVIDERS, 0.0)
         # Refresh passes run on daemon threads, so quitting does not wait out
         # a slow usage fetch; this tracks the ones renewing a login, which it
         # must (see finish_exit).
@@ -240,7 +246,10 @@ class CswapApp(App):
         if self._start == "watch":
             # Stacked over the dashboard so Esc lands there, not on exit.
             self.push_screen(WatchScreen())
-        self.set_interval(self.POLL_INTERVAL_S, self._tick)
+        elif self._start == "auto":
+            # Only `ccswap tui --auto` goes LIVE; the menu route stays dry-run.
+            self.push_screen(AutoScreen("claude", start_live=True))
+        self.set_interval(self.POLL_INTERVAL_S, self._poll)
         self.set_interval(1.0, self._update_refresh_status)
         self.set_interval(self.CODEX_RELOAD_RETRY_S, self._retry_codex_reload)
         self._tick()
@@ -301,7 +310,32 @@ class CswapApp(App):
 
     # -- snapshot poll loop ---------------------------------------------------
 
-    def _tick(self) -> None:
+    @property
+    def shown_screen(self) -> Screen:
+        """The screen on view; one under a dialog still is."""
+        return next(
+            (s for s in reversed(self.screen_stack) if not isinstance(s, ModalScreen)), self.screen
+        )
+
+    def _poll(self) -> None:
+        """The periodic tick: refresh the providers with something new to read."""
+        self._tick([p for p in PROVIDERS if self._refresh_due(p)])
+
+    def _refresh_due(self, provider: str) -> bool:
+        store_only = self._store_only[provider] or self._normal_refreshing[provider]
+        # The auto-switch view shows its own provider only.
+        screen = self.shown_screen
+        hidden = isinstance(screen, AutoScreen) and screen.provider != provider
+        if (
+            self._full_next[provider]
+            or (self._last_refresh_error[provider] and not hidden)
+            or self.sources[provider].due(store_only=store_only, background=hidden)
+        ):
+            return True
+        self._checked_at[provider] = time.time()
+        return False
+
+    def _tick(self, providers: Iterable[str] = PROVIDERS) -> None:
         """Start one eligible refresh lane per provider.
 
         Normal mode prefers the fetch-enabled lane. When that lane is blocked,
@@ -314,7 +348,7 @@ class CswapApp(App):
         if stamp != self._quota_stamp:
             self._quota_stamp = stamp
             self.quota_display = load_ui_settings(root).effective_quota_display
-        for provider in PROVIDERS:
+        for provider in providers:
             if self._store_only[provider]:
                 self._start_store_refresh(provider)
             elif not self._normal_refreshing[provider]:
@@ -450,6 +484,7 @@ class CswapApp(App):
             self._normal_started_at[provider] = None
         else:
             self._store_refreshing[provider] = False
+        had_error = bool(self._last_refresh_error[provider])
         self._last_refresh_error[provider] = ""
         current = self.snapshots[provider]
         updated = snap
@@ -476,9 +511,13 @@ class CswapApp(App):
                 accounts=accounts,
                 taken_at=max(current.taken_at, snap.taken_at),
             )
-        # Textual cannot observe an in-place dict mutation. Always publish a
-        # fresh mapping so every panel/list watcher fires.
-        self.snapshots = {**self.snapshots, provider: updated}
+        if current is not None and not had_error and unstamped(updated) == unstamped(current):
+            # Nothing a view shows: note the pass, wake no watcher.
+            self.snapshots[provider] = replace(current, taken_at=updated.taken_at)
+        else:
+            # Textual cannot observe an in-place dict mutation. Publish a
+            # fresh mapping so every panel/list watcher fires.
+            self.snapshots = {**self.snapshots, provider: updated}
         self._update_refresh_status()
 
     def _update_refresh_status(self) -> None:
@@ -488,7 +527,7 @@ class CswapApp(App):
             snapshot = self.snapshots[provider]
             label = PROVIDER_LABELS[provider]
             if snapshot is not None:
-                age = max(0.0, now - snapshot.taken_at)
+                age = max(0.0, now - max(snapshot.taken_at, self._checked_at[provider]))
             else:
                 age = 0.0
             if age >= self.SNAPSHOT_AGE_NOTE_S:
@@ -692,29 +731,32 @@ class CswapApp(App):
             partial(self.switcher_for(provider).set_account_disabled, number, target),
         )
 
-    def confirm_remove(self, provider: str, number: str, email: str) -> None:
-        shown = mask_email(email) if self.mask_accounts and email else email
+    def confirm_remove(self, provider: str, acc: AccountSnapshot) -> None:
+        shown = mask_email(acc.email) if self.mask_accounts and acc.email else acc.email
+        if tag := present_tag(acc.display_tag, mask=self.mask_accounts):
+            shown = f"{shown} [{tag}]"
         self.push_screen(
             ConfirmModal(
                 self.gettext(
                     "Remove account {number} ({shown})?\n\nIts stored credentials and config backup are deleted."
-                ).format(number=number, shown=shown),
+                ).format(number=acc.number, shown=shown),
                 title=self.gettext("Remove account"),
                 yes_label=self.gettext("Remove"),
             ),
-            partial(self._on_remove_confirm, provider, number),
+            partial(self._on_remove_confirm, provider, acc),
         )
 
     def _on_remove_confirm(
-        self, provider: str, number: str, confirmed: bool | None
+        self, provider: str, acc: AccountSnapshot, confirmed: bool | None
     ) -> None:
         if confirmed:
             self._start_action(
-                self.gettext("Remove account {number}").format(number=number),
+                self.gettext("Remove account {number}").format(number=acc.number),
                 partial(
                     self.switcher_for(provider).remove_account,
-                    number,
+                    acc.number,
                     assume_yes=True,
+                    shown=acc.row,
                 ),
             )
 
@@ -762,6 +804,14 @@ class CswapApp(App):
     def _on_token_form(self, form: TokenForm | None) -> None:
         if form is None:
             return
+        if form.slot is not None and self.snapshots["claude"] is None:
+            # Nothing has shown yet what the slot holds.
+            self.notify(
+                self.gettext("The account list is still loading. Try again in a moment."),
+                severity="warning",
+            )
+            return
+        occupant = self._slot_occupant(form.slot)
         run = partial(
             self._start_action,
             self.gettext("Add account from token"),
@@ -771,16 +821,20 @@ class CswapApp(App):
                 email=form.email,
                 slot=form.slot,
                 assume_yes=True,
+                # A slot with no occupant was taken as free: checked as free.
+                shown=None if form.slot is None else occupant.row if occupant else {},
             ),
             show_output=True,
         )
-        occupant = self._slot_occupant(form.slot)
         if occupant is not None:
             self.push_screen(
                 ConfirmModal(
                     self.gettext(
                         "Slot {slot} is occupied by {occupant}. Overwrite?"
-                    ).format(slot=form.slot, occupant=occupant),
+                    ).format(
+                        slot=form.slot,
+                        occupant=mask_email(occupant.email) if self.mask_accounts else occupant.email,
+                    ),
                     title=self.gettext("Overwrite slot"),
                     yes_label=self.gettext("Overwrite"),
                 ),
@@ -789,7 +843,7 @@ class CswapApp(App):
         else:
             run()
 
-    def _slot_occupant(self, slot: int | None) -> str | None:
+    def _slot_occupant(self, slot: int | None) -> AccountSnapshot | None:
         snapshot = self.snapshots["claude"]
         if slot is None or snapshot is None:
             return None
@@ -797,7 +851,7 @@ class CswapApp(App):
         # never trigger an overwrite warning here.
         for acc in snapshot.accounts:
             if acc.number == str(slot):
-                return mask_email(acc.email) if self.mask_accounts else acc.email
+                return acc
         return None
 
     # -- navigation -------------------------------------------------------------

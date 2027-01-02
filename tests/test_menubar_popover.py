@@ -4,15 +4,23 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from ccswap import menubar_popover as mp
 
 
+ROW = {"email": "a@x.com"}
+
+
 class Fake:
     def __init__(self):
         self.calls = []
+        self.drawn = SimpleNamespace(email="a@x.com", display_tag="personal", row=ROW)
+
+    def account(self, provider_id, number):
+        return self.drawn
 
     def __getattr__(self, name):
         def call(*args, **kwargs):
@@ -67,7 +75,7 @@ def test_remove_needs_confirmation():
     body = {"action": "remove", "provider": "claude", "number": 1}
     reply, calls = run(body, confirm=lambda *_: False)
     assert reply["cancelled"] and calls == []
-    assert run(body, confirm=lambda *_: True)[1] == [("remove", ("claude", 1), {})]
+    assert run(body, confirm=lambda *_: True)[1] == [("remove", ("claude", 1, ROW), {})]
 
 
 def test_settings_actions_validated():
@@ -288,10 +296,33 @@ def test_remove_confirms_on_main_before_the_action_thread():
     runner, got, _ = _runner(ctl, confirm=lambda *a: True)
     runner.handle({"action": "remove", "provider": "claude", "number": 2})
     ctl.drain()
-    assert ctl.calls == [("remove", ("claude", 2), {})] and got[0][0]["ok"]
+    assert ctl.calls == [("remove", ("claude", 2, ROW), {})] and got[0][0]["ok"]
 
     runner.handle({"action": "remove", "provider": "claude", "number": "x"})  # invalid: no dialog
     assert got[-1][0]["error"] == "invalid request"
+
+
+def test_remove_acts_on_the_account_the_dialog_named():
+    """The drawn account is replaced while the dialog is open."""
+    ctl, asked = ThreadedCtl(), []
+
+    def confirm(title, message):
+        asked.append(message)
+        ctl.drawn = SimpleNamespace(email="b@x.com", display_tag="personal", row={"email": "b@x.com"})
+        return True
+
+    runner, got, _ = _runner(ctl, confirm=confirm)
+    runner.handle({"action": "remove", "provider": "claude", "number": 2})
+    ctl.drain()
+    assert asked == ["Remove Claude Code account 2 (a@x.com [personal])?"]
+    assert ctl.calls == [("remove", ("claude", 2, ROW), {})]
+
+
+def test_remove_of_an_account_not_drawn_is_refused():
+    ctl = Fake()
+    ctl.drawn = None
+    reply = mp.dispatch(ctl, {"action": "remove", "provider": "claude", "number": 9}, confirm=lambda *_: True)
+    assert not reply["ok"] and ctl.calls == []
 
 
 def test_a_failing_queued_call_does_not_strand_the_runner(tmp_path):
@@ -347,3 +378,24 @@ def test_terminate_replies_are_appkits():
     appkit = pytest.importorskip("AppKit")
     assert (mp.NS_TERMINATE_NOW, mp.NS_TERMINATE_LATER) == (appkit.NSTerminateNow, appkit.NSTerminateLater)
     assert appkit.NSTerminateCancel not in (mp.NS_TERMINATE_NOW, mp.NS_TERMINATE_LATER)
+
+
+def test_ctrl_c_quits_the_popover(monkeypatch):
+    """Without this AppKit swallows the KeyboardInterrupt and the app stays up."""
+    import sys
+    from types import SimpleNamespace
+
+    from ccswap import menubar_popover
+
+    events = []
+    app = SimpleNamespace(setActivationPolicy_=lambda policy: None, setDelegate_=lambda shell: None,
+                          run=lambda: events.append("run"))
+    shell = SimpleNamespace(repaint=lambda: None)
+    shell_class = SimpleNamespace(
+        alloc=lambda: SimpleNamespace(initWithController_=lambda controller: shell))
+    monkeypatch.setattr(menubar_popover, "_make_shell_class", lambda: (
+        shell_class, SimpleNamespace(sharedApplication=lambda: app), 1))
+    monkeypatch.setitem(sys.modules, "PyObjCTools", SimpleNamespace(
+        AppHelper=SimpleNamespace(installMachInterrupt=lambda: events.append("ctrl-c"))))
+    assert menubar_popover.run(None) == 0
+    assert events == ["ctrl-c", "run"]

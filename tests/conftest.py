@@ -7,10 +7,10 @@ import gc
 import ipaddress
 import json
 import os
-import shutil
+import signal
 import socket
+import subprocess
 import sys
-import tempfile
 import threading
 import urllib.error
 import urllib.request
@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 
 from ccswap import macos_keychain as _macos_keychain
+from ccswap import oauth as _oauth
 from ccswap import paths as _paths
 
 
@@ -552,6 +553,25 @@ def block_real_keychain(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def block_real_launchctl(request, monkeypatch):
+    """Safety net: no test may reach the developer's launchd services.
+
+    A service label is per user, not per ``HOME``, so an install or uninstall
+    under an isolated home would still replace or stop the real one. Stubbed to
+    "no such service". ``@pytest.mark.real_launchctl`` opts out for tests that
+    mock the subprocess calls themselves.
+    """
+    if request.node.get_closest_marker("real_launchctl"):
+        return
+    from ccswap import launch_agent
+
+    monkeypatch.setattr(
+        launch_agent, "_launchctl",
+        lambda *args: subprocess.CompletedProcess(args, 113, "", "blocked in tests"),
+    )
+
+
+@pytest.fixture(autouse=True)
 def block_real_codex_daemon(request, monkeypatch):
     """Safety net: no test may restart the developer's Codex background server.
 
@@ -560,17 +580,20 @@ def block_real_codex_daemon(request, monkeypatch):
     ``is_codex_running``, which tests patch. ``@pytest.mark.real_codex_daemon``
     opts out for tests that mock the subprocess calls themselves.
     """
-    if request.node.get_closest_marker("real_codex_daemon"):
-        return
     from ccswap import codex_daemon
 
+    # Even those must not leave a detached process behind.
+    if not request.node.get_closest_marker("real_codex_watcher"):
+        monkeypatch.setattr(codex_daemon, "spawn_watcher", lambda codex_home, state_dir: None)
+    if request.node.get_closest_marker("real_codex_daemon"):
+        return
     monkeypatch.setattr(
         codex_daemon, "reload_after_switch",
         lambda codex_home=None, state_dir=None: codex_daemon.NOT_RUNNING,
     )
     # Autoswitch ticks and the menu bar retry a skipped reload.
     monkeypatch.setattr(
-        codex_daemon, "retry_pending", lambda codex_home=None, state_dir=None: None
+        codex_daemon, "retry_pending", lambda codex_home=None, state_dir=None, **_: None
     )
     # The "not running" hint then asks whether Codex is live; tests that care
     # patch this themselves, the rest must not scan the real process table.
@@ -798,6 +821,90 @@ def _unreachable_urlopen(*args, **kwargs):
 
 
 urllib.request.urlopen = _unreachable_urlopen
+
+_real_open_no_redirect = _oauth.open_no_redirect
+
+
+def _open_no_redirect_through_urlopen(req, timeout, *, context=None):
+    """The real one sends through an opener of its own, which neither the guard
+    above nor a test's stand-in for ``urllib.request.urlopen`` would catch."""
+    return urllib.request.urlopen(
+        req, timeout=timeout, **({} if context is None else {"context": context})
+    )
+
+
+_oauth.open_no_redirect = _open_no_redirect_through_urlopen
+
+
+@pytest.fixture
+def real_open_no_redirect(monkeypatch):
+    """Put the real ``oauth.open_no_redirect`` back, for loopback servers only.
+    Proxies are off, so a loopback address is dialled directly."""
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("no_proxy", "*")
+    _oauth._no_redirect_opener.cache_clear()  # the opener reads proxies when built
+    monkeypatch.setattr(_oauth, "open_no_redirect", _real_open_no_redirect)
+    yield
+    _oauth._no_redirect_opener.cache_clear()
+
+
+@pytest.fixture
+def redirecting_pair():
+    """Two loopback servers: ``pair(status, answer)`` makes the first answer
+    every request with ``status`` and a ``Location`` naming the second, which
+    answers ``answer`` (status, body). A ``status`` of 200 redirects nowhere.
+    Returns the first one's URL and the requests each server received."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    servers = []
+
+    def pair(status, answer=(200, b"{}")):
+        received = {"first": [], "elsewhere": []}
+
+        def serve(name, code, body, location=None):
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    received[name].append(self.headers.get("Authorization"))
+                    self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                    self.send_response(code)
+                    if location:
+                        self.send_header("Location", location)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                do_POST = do_GET
+
+            server = HTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            ).start()
+            servers.append(server)
+            return f"http://127.0.0.1:{server.server_port}/"
+
+        elsewhere = serve("elsewhere", *answer)
+        location = None if status == 200 else elsewhere
+        return serve("first", status, b"{}" if status == 200 else b"", location), received
+
+    yield pair
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    """``ccswap auto`` run in this process leaves its handlers behind."""
+    saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
 
 
 @pytest.fixture(autouse=True)

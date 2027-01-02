@@ -9,11 +9,9 @@ thread worker: the Claude selector reads the sequence file.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from rich.text import Text
@@ -230,8 +228,11 @@ class Sidebar(Vertical):
         self.set_interval(30.0, self.update_panels)
 
     def update_panels(self) -> None:
-        """Recompute off the UI thread; skipped while the sidebar is hidden."""
+        """Recompute off the UI thread; skipped while the sidebar is hidden
+        (its screen asks again when it comes back)."""
         if not self.is_mounted or not self.screen.has_class("-wide"):
+            return
+        if self.app.shown_screen is not self.screen:
             return
         if self._computing:  # one at a time; the newest request runs next
             self._rerun = True
@@ -300,7 +301,10 @@ class Sidebar(Vertical):
             self.update_panels()
         palette = Palette.from_theme(self.app.current_theme)
         tr = self.app.gettext
-        self.query_one("#up-next", Static).update(up_next_text(rows, palette, tr, self.app.quota_display))
-        self.query_one("#recent-switches", Static).update(
-            recent_text(recent, palette, overview.clock(), tr, empty=empty)
+        overview.update_static(
+            self.query_one("#up-next", Static), up_next_text(rows, palette, tr, self.app.quota_display)
+        )
+        overview.update_static(
+            self.query_one("#recent-switches", Static),
+            recent_text(recent, palette, overview.clock(), tr, empty=empty),
         )

@@ -1,6 +1,6 @@
 [project]
 name = "ccswap"
-version = "1.14.0"
+version = "1.17.0"
 description = "Multi-account and usage manager for Claude Code and OpenAI Codex"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -71,7 +71,7 @@ Changelog = "https://github.com/errhythm/ccswap/releases"
 Upstream = "https://github.com/realiti4/claude-swap"
 
 [project.scripts]
-ccswap = "ccswap.cli:main"
+ccswap = "ccswap.__main__:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -108,5 +108,7 @@ asyncio_default_fixture_loop_scope = "function"
 markers = [
     "no_keychain_fake: opt out of the autouse in-memory Keychain guard (test mocks subprocess itself, or runs against a temp keychain on GitHub Actions)",
     "no_oauth_profile_fake: opt out of the autouse fetch_oauth_profile stub (test exercises fetch_oauth_profile itself against a mocked urlopen)",
+    "real_launchctl: opt out of the autouse launchctl stub (test mocks the subprocess calls itself)",
     "real_codex_daemon: opt out of the autouse Codex background-server stub (test mocks the subprocess calls itself)",
+    "real_codex_watcher: opt out of the autouse stub for the detached Codex session watcher (test mocks Popen itself)",
 ]

@@ -8,10 +8,13 @@ the paths/models/usage_store import cycle.
 from __future__ import annotations
 
 import errno
+import json
 import os
+import stat
 import sys
 import tempfile
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 # Windows error codes that usually mean "someone else has the file open right
@@ -20,6 +23,60 @@ from pathlib import Path
 # also be a persistent condition (ACLs, read-only attribute), which still
 # surfaces once the bounded retries are exhausted.
 _TRANSIENT_WIN_ERRORS = frozenset({5, 32, 33})
+
+
+def read_json_dict(path: Path) -> dict:
+    """The JSON object at ``path``; ``{}`` when it is missing, unreadable or not an object."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def top_level_values(raw: bytes, keys: Iterable[str]) -> tuple | None:
+    """The values of ``keys`` (None for one that is absent) in a JSON object
+    written with an indent of two, found without parsing the rest of it. None
+    when a key cannot be told apart that way."""
+    values: list = []
+    for key in keys:
+        name = b'"%s"' % key.encode()
+        count = raw.count(name)
+        if not count:
+            values.append(None)
+            continue
+        # A raw line break is never inside a JSON string, so this is a key.
+        line = b"\n  " + name + b": "
+        start = raw.find(line) + len(line)
+        if count > 1 or start < len(line):
+            return None
+        if raw[start:start + 1] == b"{":
+            end = raw.find(b"\n  }", start) + 4
+        else:
+            end = raw.find(b"\n", start)
+        try:
+            values.append(json.loads(raw[start:end].rstrip(b",\r")))
+        except ValueError:
+            return None
+    return tuple(values)
+
+
+def stat_stamp(paths: Iterable[os.PathLike | str]) -> tuple:
+    """A token that changes when any of ``paths`` is written, replaced, added or
+    removed. A directory stands for the files directly in it."""
+    stamp: list = []
+    for path in paths:
+        try:
+            info = os.stat(path)
+            if stat.S_ISDIR(info.st_mode):
+                with os.scandir(path) as entries:
+                    files = sorted((entry.name, entry.stat()) for entry in entries if entry.is_file())
+                stamp.append(tuple((name, s.st_mtime_ns, s.st_size, s.st_ino) for name, s in files))
+            else:
+                stamp.append((info.st_mtime_ns, info.st_size, info.st_ino))
+        except OSError as exc:
+            stamp.append(exc.errno)
+    return tuple(stamp)
 
 
 def read_text_with_retry(
@@ -333,15 +390,6 @@ def make_dir_link(target: os.PathLike | str, link: os.PathLike | str) -> None:
         _winapi.CreateJunction(os.fspath(target), os.fspath(link))
     else:
         os.symlink(target, link, target_is_directory=True)
-
-
-def make_file_link(target: os.PathLike | str, link: os.PathLike | str) -> None:
-    """Put a symlink at ``link`` leading to the file ``target``.
-
-    The one link cswap makes that needs a privilege on Windows: Developer
-    Mode, or an elevated token. ``can_symlink`` says so in advance.
-    """
-    os.symlink(target, link)
 
 
 # ``(directory, kind) -> bool``: each probe runs once per process. Module-level

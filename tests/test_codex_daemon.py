@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 
 import pytest
 
@@ -695,7 +697,7 @@ def two_accounts(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("outcome,text", [
     (cd.RESTARTED, "Restarted Codex's background server"),
-    (cd.SKIPPED_SESSIONS, "codex app-server daemon restart"),
+    (cd.SKIPPED_SESSIONS, "ccswap codex resume"),
     (cd.FAILED, "Couldn't restart"),
     (cd.UNKNOWN, "codex app-server daemon restart"),
 ])
@@ -832,28 +834,48 @@ def test_any_command_hands_a_pending_reload_to_a_detached_process(pending_root, 
     assert capsys.readouterr() == ("", "")  # never waits on or prints the retry
 
 
-def test_detached_retry_targets_this_codex_home(pending_root, monkeypatch):
-    cli, root, _calls = pending_root
-    seen = []
-    monkeypatch.setattr(cd, "retry_pending", lambda home, state: seen.append((home, state)))
-    cli._retry_codex_reload()
-    assert seen == [(root / "codex-home", root)]
-
-
-def test_spawned_retry_is_detached(monkeypatch):
+def test_any_command_watches_this_codex_home(tmp_path, monkeypatch):
     from ccswap import cli
 
-    seen = {}
-    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: seen.update(cmd=cmd, **kw))
-    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli.paths, "get_backup_root", lambda: tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    seen = []
+    monkeypatch.setattr(cd, "spawn_watcher", lambda home, state: seen.append((home, state)))
     cli._spawn_codex_reload_retry()
-    assert seen["cmd"][:3] == [cli.sys.executable, "-P", "-c"]  # -P: not from cwd
-    assert seen["stdout"] == subprocess.DEVNULL and seen["stdin"] == subprocess.DEVNULL
-    assert seen["start_new_session"] is True
+    assert seen == [(tmp_path / "codex-home", tmp_path)]
+
+
+@pytest.mark.real_codex_watcher
+def test_watcher_is_detached_and_told_its_folders(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    seen = []
+    monkeypatch.setattr("subprocess.Popen", lambda cmd, **kw: seen.append((cmd, kw)))
+    monkeypatch.setattr(cd.sys, "platform", "darwin")
+    cd.spawn_watcher(home, state)
+    assert seen == []  # nothing waiting
+    cd._write_pending(state, home, 4242)
+    cd.spawn_watcher(home, state)
+    [(cmd, kw)] = seen
+    assert cmd[:3] == [cd.sys.executable, "-P", "-c"]  # -P: not from cwd
+    assert cmd[4:] == [str(home.resolve()), str(state.resolve())]
+    assert kw["stdout"] == kw["stdin"] == subprocess.DEVNULL
+    assert kw["start_new_session"] is True
+    ran = []
+    monkeypatch.setattr(cd, "finish_pending", lambda *a: ran.append(a))
+    monkeypatch.setattr(cd.sys, "argv", ["-c", *cmd[4:]])
+    exec(cmd[3], {})
+    assert ran == [(home.resolve(), state.resolve())]
+
+    def fail(*a, **kw):
+        raise OSError
+
+    monkeypatch.setattr("subprocess.Popen", fail)
+    cd.spawn_watcher(home, state)  # the switch is written: never raises
 
 
 @pytest.mark.parametrize("argv", [
-    [], ["codex", "switch", "1"], ["codex", "auto"], ["auto"], ["guard", "x"],
+    [], ["codex", "switch", "1"], ["codex", "auto"], ["codex", "resume"],
+    ["codex", "--debug", "resume", "--last"], ["auto"], ["guard", "x"],
     ["tui"], ["--no-mouse"], ["watch"],
 ])
 def test_commands_that_handle_it_themselves_skip_it(pending_root, argv):
@@ -909,3 +931,399 @@ def test_tui_switch_notice_warns_when_the_server_kept_the_old_login(daemon, seve
     CswapApp._action_done(app, "Switch", ActionResult(True, "", payload), False)
     assert notes[0]["severity"] == severity
     assert notes[0]["timeout"] == (20 if severity == "warning" else 5)
+
+
+# --- which account the running server holds -----------------------------------
+
+
+def test_server_login_follows_the_server_not_the_switches(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    assert cd.server_login(state, home) is None
+    cd.remember_server_login(state, home, "2", "two@example.com")
+    cd.remember_server_login(state, home, "1", "one@example.com")  # a second switch
+    assert cd.server_login(state, home) == ("2", "two@example.com")
+    assert cd.server_login(state, tmp_path / "other-home") is None
+
+    monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: 4343)  # restarted
+    assert cd.server_login(state, home) is None
+    cd.remember_server_login(state, home, "1", "one@example.com")
+    assert cd.server_login(state, home) == ("1", "one@example.com")
+
+    monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: None)  # stopped
+    assert cd.server_login(state, home) is None
+
+
+@pytest.mark.parametrize("pending_pid,noted", [(4242, False), (None, False), (4141, True)])
+def test_server_login_is_not_guessed_after_an_unrecorded_switch(
+    monkeypatch, tmp_path, pending_pid, noted,
+):
+    """An older ccswap skipped this server's reload and left no record."""
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, pending_pid)
+    cd.remember_server_login(state, home, "2", "two@example.com")
+    assert (cd.server_login(state, home) is not None) is noted
+
+
+def test_switch_records_the_account_it_left(two_accounts, monkeypatch):
+    instance, home = two_accounts
+    monkeypatch.setattr(cd, "daemon_pid", lambda codex_home: 4242)
+    instance.switch_to("1", json_output=True)
+    assert cd.server_login(instance.backup_dir, home) == ("2", "two@example.com")
+
+
+def test_urgent_accounts_are_read_again_sooner(two_accounts, monkeypatch):
+    instance, _home = two_accounts
+    clock, fetched = [1_800_000_000.0], []
+    monkeypatch.setattr(codex.time, "time", lambda: clock[0])
+    monkeypatch.setattr(codex, "fetch_codex_usage", lambda auth, base_url: fetched.append(
+        auth["tokens"]["account_id"]) or {"weekly": {"pct": 90.0}})
+    instance.accounts_snapshot()
+    assert sorted(fetched) == ["account-one", "account-two"]
+    clock[0] += 60
+    instance.accounts_snapshot()
+    assert len(fetched) == 2
+    instance.accounts_snapshot(urgent=frozenset({"2"}))
+    assert fetched[2:] == ["account-two"]
+
+
+# --- finishing a reload the moment the blocking session exits -----------------
+
+
+def _waiting_engine(monkeypatch, tmp_path, *, interval=30.0, **kwargs):
+    switcher = FakeCodexSwitcher(tmp_path, (_account("1", 20, active=True),))
+    events = []
+    engine = CodexAutoSwitchEngine(
+        switcher, AutoSwitchSettings(interval_seconds=interval), events.append, **kwargs)
+    monkeypatch.setattr("ccswap.codex_daemon.SESSION_EXIT_POLL_S", 0.01)
+    monkeypatch.setattr("ccswap.codex_daemon.EXIT_RETRY_S", 0.01)
+    return engine, events
+
+
+def _wait_until_reloaded(monkeypatch, engine, *, listings, outcomes, alive=lambda pid: False):
+    """Run one wait; the reload that leaves nothing pending also ends it."""
+    pending, retries = [True], []
+    listings, outcomes = iter(listings), iter(outcomes)
+
+    def retry(home, state, **_):
+        outcome = next(outcomes)
+        retries.append(outcome)
+        if outcome == cd.RESTARTED:
+            pending[0] = False
+            engine.wake()
+        return outcome
+
+    monkeypatch.setattr(cd, "read_pending", lambda state, home: {} if pending[0] else None)
+    monkeypatch.setattr(cd, "session_pids", lambda: next(listings))
+    monkeypatch.setattr(cd, "process_alive", alive)
+    monkeypatch.setattr(cd, "retry_pending", retry)
+    engine._wait_for_next_tick()
+    return retries
+
+
+def test_reload_is_finished_as_soon_as_the_session_exits(monkeypatch, tmp_path):
+    engine, events = _waiting_engine(monkeypatch, tmp_path)
+    polls = iter([True, True, False])
+    retries = _wait_until_reloaded(monkeypatch, engine, listings=[[500]],
+                                   outcomes=[cd.RESTARTED], alive=lambda pid: next(polls))
+    assert retries == [cd.RESTARTED]
+    assert [e.kind for e in events] == ["daemon-reload"]
+
+
+def test_wait_follows_a_session_opened_meanwhile(monkeypatch, tmp_path):
+    engine, _ = _waiting_engine(monkeypatch, tmp_path)
+    seen = []
+    retries = _wait_until_reloaded(
+        monkeypatch, engine, listings=[[500], [600]], outcomes=[None, cd.RESTARTED],
+        alive=lambda pid: seen.append(pid) or False)
+    assert seen == [500, 600] and retries == [None, cd.RESTARTED]
+
+
+def test_wait_retries_while_the_server_drops_the_connection(monkeypatch, tmp_path):
+    engine, _ = _waiting_engine(monkeypatch, tmp_path)
+    retries = _wait_until_reloaded(monkeypatch, engine, listings=[[500], [], []],
+                                   outcomes=[None, None, cd.RESTARTED])
+    assert retries == [None, None, cd.RESTARTED]
+
+
+def test_wait_gives_up_until_the_next_tick_when_something_else_blocks(monkeypatch, tmp_path):
+    engine, _ = _waiting_engine(monkeypatch, tmp_path, interval=0.3)
+    retries = _wait_until_reloaded(monkeypatch, engine, listings=[[500], [], [], [], []],
+                                   outcomes=[None] * 4)
+    assert retries == [None] * 4  # the exit, then EXIT_RETRIES
+
+
+def test_wait_ends_with_the_interval_when_the_clock_lags(monkeypatch, tmp_path):
+    """Windows can wake a wait a tick early; that must not add another retry."""
+    engine, _ = _waiting_engine(monkeypatch, tmp_path, interval=0.3)
+    clock = [0.0]
+
+    def wait(seconds):
+        clock[0] += seconds * 0.9
+        return False
+
+    monkeypatch.setattr("ccswap.codex_autoswitch.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(engine._wake, "wait", wait)
+    retries = _wait_until_reloaded(monkeypatch, engine, listings=[[500], [], [], [], []],
+                                   outcomes=[None] * 4)
+    assert retries == [None] * 4
+
+
+@pytest.mark.parametrize("dry_run,pending", [(True, {}), (False, None)])
+def test_wait_never_scans_without_a_reload_to_finish(monkeypatch, tmp_path, dry_run, pending):
+    engine, _ = _waiting_engine(monkeypatch, tmp_path, interval=0.01, dry_run=dry_run)
+    monkeypatch.setattr(cd, "read_pending", lambda state, home: pending)
+    monkeypatch.setattr(cd, "session_pids", lambda: pytest.fail("scanned"))
+    engine._wait_for_next_tick()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="os.kill(pid, 0) is POSIX only")
+def test_process_alive_follows_a_real_process():
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        assert cd.process_alive(child.pid) is True
+    finally:
+        child.kill()
+        child.wait()
+    assert cd.process_alive(child.pid) is False
+
+
+# --- ccswap codex resume ------------------------------------------------------
+
+
+@pytest.mark.real_codex_daemon
+def test_launch_finishes_a_waiting_reload(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, 4242)
+    monkeypatch.setattr(cd, "sessions_running", lambda: False)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.RESTARTED)
+    assert cd.prepare_launch(home, state, "1") == cd.RESTARTED
+    assert cd.read_pending(state, home) is None
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: pytest.fail("done"))
+    assert cd.prepare_launch(home, state, "1") is None
+
+
+@pytest.mark.real_codex_daemon
+def test_launch_says_why_the_server_stays_put(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, 4242)
+    monkeypatch.setattr(cd, "sessions_running", lambda: True)
+    monkeypatch.setattr(cd, "session_pids", lambda: [500])
+    monkeypatch.setattr(cd.time, "sleep", lambda s: pytest.fail("waited for an open session"))
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.SKIPPED_SESSIONS)
+    assert cd.prepare_launch(home, state, "1") == cd.SKIPPED_SESSIONS
+
+
+@pytest.mark.real_codex_daemon
+@pytest.mark.parametrize("busy,outcome", [(3, cd.RESTARTED), (99, cd.SKIPPED_SESSIONS)])
+def test_launch_waits_for_a_closed_sessions_connection(monkeypatch, tmp_path, busy, outcome):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, 4242)
+    monkeypatch.setattr(cd, "session_pids", lambda: [])
+    monkeypatch.setattr(cd, "_LAUNCH_RETRY_S", 0)
+    checks = []
+
+    def check(codex_home):
+        checks.append(1)
+        return cd.SKIPPED_SESSIONS if len(checks) <= busy else cd.RESTARTED
+
+    monkeypatch.setattr(cd, "_check_and_restart", check)
+    assert cd.prepare_launch(home, state, "1") == outcome
+    assert len(checks) == (4 if outcome == cd.RESTARTED else 2 + cd._LAUNCH_RETRIES)
+
+
+@pytest.mark.real_codex_daemon
+@pytest.mark.parametrize("selected,outcome", [("1", cd.RESTARTED), ("2", None), (None, None)])
+def test_launch_moves_a_server_known_to_hold_another_account(
+    monkeypatch, tmp_path, selected, outcome,
+):
+    home, state = _pending_setup(monkeypatch, tmp_path)  # nothing pending
+    monkeypatch.setattr(cd, "server_login", lambda state, home: ("2", "2@example.com"))
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: cd.RESTARTED)
+    assert cd.prepare_launch(home, state, selected) == outcome
+
+
+@pytest.mark.real_codex_daemon
+def test_launch_waits_for_a_restart_already_under_way(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, 4242)
+    monkeypatch.setattr(cd, "_check_and_restart", lambda codex_home: pytest.fail("twice"))
+    lock = cd._reload_lock(state)
+    assert lock.acquire(timeout=1)
+
+    def finish():
+        cd._pending_path(state).unlink()
+        lock.release()
+
+    timer = threading.Timer(0.2, finish)
+    timer.start()
+    try:
+        assert cd.prepare_launch(home, state, "1") is None
+    finally:
+        timer.join()
+
+
+@pytest.fixture
+def resume(monkeypatch, tmp_path):
+    from ccswap import cli, codex_binary
+
+    seen = {"prepared": 0, "exec": None}
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(codex_binary, "resolve_codex_binary", lambda env: ["/x/codex"])
+    monkeypatch.setattr(cli, "CodexAccountSwitcher", lambda: SimpleNamespace(
+        codex_home=tmp_path, backup_dir=tmp_path, current_account_number=lambda: "1"))
+    monkeypatch.setattr(cli.os, "execv", lambda path, argv: seen.update(exec=argv))
+
+    def run(outcome, *args, before=()):
+        def prepare(home, state, selected):
+            assert seen["exec"] is None and selected == "1"  # before Codex starts
+            seen["prepared"] += 1
+            return outcome
+
+        monkeypatch.setattr(cd, "prepare_launch", prepare)
+        cli._codex_command([*before, "resume", *args])
+        return seen
+
+    return run
+
+
+@pytest.mark.parametrize("outcome,says", [
+    (None, ""), (cd.NOT_RUNNING, ""), (cd.RESTARTED, "Restarted Codex"),
+    (cd.SKIPPED_SESSIONS, "Codex is running"), (cd.FAILED, "Couldn't restart"),
+])
+def test_resume_prepares_the_server_then_becomes_codex(resume, capsys, outcome, says):
+    seen = resume(outcome, "--last", "--help")
+    assert seen == {"prepared": 1, "exec": ["/x/codex", "resume", "--last", "--help"]}
+    out, err = capsys.readouterr()
+    assert out == "" and (says in err if says else err == "")
+
+
+def test_resume_without_the_shared_server_leaves_it_alone(resume):
+    assert resume(cd.RESTARTED, "--no-daemon")["prepared"] == 0
+
+
+def test_resume_after_an_option(resume):
+    seen = resume(None, "--last", before=["--debug"])
+    assert seen == {"prepared": 1, "exec": ["/x/codex", "resume", "--last"]}
+
+
+# --- watching after a manual switch -------------------------------------------
+
+
+def _watched(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cd, "spawn_watcher", lambda home, state: seen.append((home, state)))
+    return seen
+
+
+def test_manual_switch_leaves_a_watcher(two_accounts, monkeypatch):
+    instance, home = two_accounts
+    watched = _watched(monkeypatch)
+    instance.switch_to("1", json_output=True)
+    assert watched == [(home, instance.backup_dir)]
+
+    instance.switch_to("1", json_output=True)  # already active, nothing waiting
+    assert len(watched) == 1
+    cd._write_pending(instance.backup_dir, home, 4242)
+    instance.switch_to("1", json_output=True)
+    assert len(watched) == 2
+
+    instance.switch_to("2", json_output=True, reload_daemon=False)  # the caller's job
+    assert len(watched) == 2
+
+
+def _watch(monkeypatch, tmp_path, *, listings, outcomes, alive=lambda pid: False):
+    """Run the detached watcher; returns its waits and its retries."""
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, 4242)
+    waits, retries = [], []
+    listings, outcomes = iter(listings), iter(outcomes)
+
+    def retry(home, state):
+        retries.append(next(outcomes))
+        if retries[-1] == cd.RESTARTED:
+            cd._pending_path(state).unlink()
+        return retries[-1]
+
+    monkeypatch.setattr(cd.time, "sleep", waits.append)
+    monkeypatch.setattr(cd, "session_pids", lambda: next(listings))
+    monkeypatch.setattr(cd, "process_alive", alive)
+    monkeypatch.setattr(cd, "retry_pending", retry)
+    cd.finish_pending(home, state)
+    return waits, retries
+
+
+def test_watcher_restarts_once_the_session_exits(monkeypatch, tmp_path):
+    polls = iter([True, True, False])
+    waits, retries = _watch(monkeypatch, tmp_path, listings=[[500]],
+                            outcomes=[cd.RESTARTED], alive=lambda pid: next(polls))
+    assert waits == [cd.SESSION_EXIT_POLL_S] * 3 and retries == [cd.RESTARTED]
+
+
+def test_watcher_slows_down_when_something_unseen_blocks(monkeypatch, tmp_path):
+    waits, retries = _watch(monkeypatch, tmp_path, listings=[[]] * 4 + [None],
+                            outcomes=[None] * 4 + [cd.RESTARTED])
+    assert waits == [cd.EXIT_RETRY_S] * cd.EXIT_RETRIES + [cd.BLOCKED_RETRY_S] * 2
+    assert len(retries) == 5
+
+
+def test_watcher_lists_sessions_again_in_case_a_pid_was_reused(monkeypatch, tmp_path):
+    monkeypatch.setattr(cd, "SESSION_RELIST_S", 0)
+    _waits, retries = _watch(monkeypatch, tmp_path, listings=[[500], [500], []],
+                             outcomes=[cd.RESTARTED], alive=lambda pid: True)
+    assert retries == [cd.RESTARTED]
+
+
+def test_watcher_ends_when_the_reload_is_finished_elsewhere(monkeypatch, tmp_path):
+    state = tmp_path / "state"
+
+    def alive(pid):
+        cd._pending_path(state).unlink()
+        return True
+
+    waits, retries = _watch(monkeypatch, tmp_path, listings=[[500]], outcomes=[], alive=alive)
+    assert len(waits) == 2 and retries == []
+
+
+def test_only_one_watcher_runs(monkeypatch, tmp_path):
+    from ccswap.locking import FileLock
+
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, 4242)
+    monkeypatch.setattr(cd, "_WATCH_LOCK_WAIT_S", 0)
+    monkeypatch.setattr(cd, "watch_pending", lambda *a, **kw: pytest.fail("a second watcher"))
+    with FileLock(state / cd._WATCH_LOCK_FILENAME):
+        cd.finish_pending(home, state)
+
+
+def test_engine_notices_a_reload_queued_while_it_sleeps(monkeypatch, tmp_path):
+    engine, events = _waiting_engine(monkeypatch, tmp_path)
+    monkeypatch.setattr("ccswap.codex_autoswitch.PENDING_POLL_S", 0.01)
+    markers = iter([None, None])  # a manual switch lands after two looks
+    done = []
+    monkeypatch.setattr(cd, "read_pending",
+                        lambda state, home: next(markers, None if done else {}))
+    monkeypatch.setattr(cd, "session_pids", lambda: [500])
+    monkeypatch.setattr(cd, "process_alive", lambda pid: False)
+
+    def retry(home, state):
+        done.append(1)
+        engine.wake()
+        return cd.RESTARTED
+
+    monkeypatch.setattr(cd, "retry_pending", retry)
+    engine._wait_for_next_tick()
+    assert [e.kind for e in events] == ["daemon-reload"]
+
+
+def test_retry_after_exit_allows_for_a_slow_disconnect(monkeypatch, tmp_path):
+    home, state = _pending_setup(monkeypatch, tmp_path)
+    cd._write_pending(state, home, 4242)
+    monkeypatch.setattr(cd, "EXIT_RETRY_S", 0)
+    monkeypatch.setattr(cd, "session_pids", lambda: [])
+    outcomes = iter([None, None, cd.RESTARTED])
+    monkeypatch.setattr(cd, "retry_pending", lambda home, state: next(outcomes))
+    assert cd.retry_after_exit(home, state) == cd.RESTARTED
+    calls = []
+    monkeypatch.setattr(cd, "retry_pending", lambda home, state: calls.append(1))
+    monkeypatch.setattr(cd, "session_pids", lambda: [600])  # another one is open
+    assert cd.retry_after_exit(home, state) is None and len(calls) == 1

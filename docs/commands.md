@@ -93,9 +93,14 @@ ccswap run 2                     # Run an account in this terminal only (session
 ccswap auto                      # Auto-switch when nearing rate limits (see [auto-switching.md](auto-switching.md))
 ccswap auto --install-service    # Keep auto-switch running via launchd (macOS)
 ccswap codex list                # List saved Codex CLI accounts
+ccswap grok list                 # List saved Grok CLI accounts
+ccswap grok switch 2             # Switch the Grok CLI login
 ccswap hub install               # Serve quota to T3 Code as a CLIProxyAPI hub (see [hub.md](hub.md))
 ccswap hub key                   # Print the hub's management key
+ccswap keeper login codex work   # Keep a login here and lend it to your other machines (see [keeper.md](keeper.md))
+ccswap keeper sync               # Borrow logins and shared CLAUDE.md/AGENTS.md from the keeper now
 ccswap codex switch 2            # Switch the file-backed Codex login
+ccswap codex resume              # Finish a switch a running session held up, then run 'codex resume'
 ccswap config                    # Show or edit settings (see [configuration.md](configuration.md))
 ccswap list                      # Every provider's accounts with quota and reset times
 ccswap list --provider codex     # Restrict to one provider (claude|codex|agy|all, any registered provider)
@@ -103,7 +108,7 @@ ccswap list --token-status       # Add source-labelled OAuth token diagnostics
 ccswap list --sort reset         # Soonest reset first; 5h or 7d sorts by that window only
 ccswap list --usable-first       # Usable accounts first, then those at a limit by when they free up
 ccswap status                    # Show current account
-ccswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
+ccswap add --slot 3              # Add account to a specific slot (asks before it overwrites or moves)
 ccswap add --alias dev           # Add account and give it a short alias
 ccswap remove 2                  # Remove an account
 ccswap relogin 2                 # Renew a saved account's login without switching
@@ -121,6 +126,7 @@ ccswap history --days 14 --provider codex --json  # Longer look-back, one provid
 ccswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 ccswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `ccswap add`)
 ccswap tui                       # Interactive dashboard (also: bare `ccswap`)
+ccswap tui --auto                # Dashboard, opened on the Claude Code auto-switch view, LIVE
 ccswap watch                     # Dashboard, opened on the live watch page
 ccswap upgrade                   # Upgrade ccswap to the latest version, and the Claude Code mod if it's on
 ccswap purge                     # Remove all ccswap data

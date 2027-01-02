@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual.widgets import Static
 
@@ -22,6 +23,7 @@ from ccswap.json_output import USAGE_API_KEY
 from ccswap.models import AccountSnapshot
 from ccswap.quota_display import QuotaDisplay
 from ccswap.reset_credit_display import reset_credit_display
+from ccswap.snapshot_source import aged
 from ccswap.subscription import plan_label
 from ccswap.switcher import ERROR_NOTES, _use_row
 from ccswap.tui import data
@@ -31,6 +33,44 @@ from ccswap.usage_store import STALE_OK_S
 
 if TYPE_CHECKING:
     from ccswap.tui.app import CswapApp
+
+
+class DrawnText(Static):
+    """A widget whose text follows the app's state and the clock, laid out again
+    only when that text is not the one already drawn."""
+
+    _drawn: Text | None = None
+
+    def text(self) -> Text:
+        raise NotImplementedError
+
+    def render(self) -> Text:
+        self._drawn = self.text()
+        return self._drawn
+
+    def changed(self) -> bool:
+        drawn = self._drawn
+        return self.render() != drawn
+
+    def refresh_if_changed(self) -> None:
+        drawn = self._drawn
+        if self.changed():
+            self.refresh(layout=not self.fits(drawn))
+
+    def fits(self, drawn: Text | None) -> bool:
+        """Whether the text now takes the rows ``drawn`` took, so that painting
+        it needs no layout of the screen."""
+        if drawn is None or self._drawn is None:
+            return False
+        old, new = drawn.plain.split("\n"), self._drawn.plain.split("\n")
+        width = self.content_size.width
+        return len(old) == len(new) and all(cell_len(line) <= width for line in old + new)
+
+
+def update_static(widget: Static, text: Text | str) -> None:
+    """``widget.update(text)``, skipped when it already shows ``text``."""
+    if widget.content != text:
+        widget.update(text)
 
 
 def clock() -> float:
@@ -467,6 +507,19 @@ def _sentinel_lines(acc: AccountSnapshot, palette: Palette, mode: QuotaDisplay) 
 _USE_STYLE = {"use-now": "sev_ok", "waiting": "sev_warn", "blocked": "sev_warn", "unused": "sev_warn"}
 
 
+def spend_text(
+    acc: AccountSnapshot, palette: Palette, mode: QuotaDisplay = QuotaDisplay()
+) -> Text | None:
+    """The short ``$$ 95%`` of a spend budget, or None without one."""
+    for window in account_windows(acc.usage.last_good):
+        if window.label == "$$" and window.pct is not None:
+            stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
+            return Text.assemble(
+                ("$$ ", palette.dim), _pct_text(window.pct, palette, stale=stale, width=1, mode=mode)
+            )
+    return None
+
+
 def _use_lines(acc: AccountSnapshot, palette: Palette) -> list[Text]:
     """The use-plan line (``ccswap list``'s ``use`` row); nothing for no or odd data."""
     plan = acc.use_plan
@@ -644,7 +697,8 @@ def compact_block(
     mode: QuotaDisplay = QuotaDisplay(),
 ) -> Text:
     """An inactive account on one line (Figma compact rows): its 5h/7d/wk
-    windows as short gauges after the name. Extra lines only for what main's
+    windows as short gauges after the name, then its spend budget as a
+    percentage alone. Extra lines only for what main's
     one-line form also adds: warnings, groups, and per-model windows when
     there is no account-wide one."""
     head = _head(
@@ -692,6 +746,10 @@ def compact_block(
             if window.pct is not None and window.pct >= 100:
                 line.append(" (!)", style=palette.sev_crit)
             sub.append(line)
+    spend = spend_text(acc, palette, mode)
+    if spend:
+        inline.append("   ")
+        inline.append(spend)
     groups = model_groups(last_good)
     if groups:
         sub += _group_lines(groups, width=width, now=now, palette=palette, stale=stale, mode=mode)
@@ -702,7 +760,7 @@ def compact_block(
         head.append(inline)
     elif inline:
         sub.insert(0, Text(" ") + inline)
-    if not main and not sub and not money:
+    if not main and not spend and not sub and not money:
         reset_display = reset_credit_display(last_good, now)
         if not (reset_display and reset_display.urgent):
             head.append("   usage unknown", style=palette.muted)
@@ -851,7 +909,7 @@ class HeaderBar(Static):
         return out
 
 
-class ProviderPanel(Static):
+class ProviderPanel(DrawnText):
     """One provider's accounts in a ``border: round`` panel: the name is the
     border title, the account count the border subtitle."""
 
@@ -860,6 +918,7 @@ class ProviderPanel(Static):
         self.provider = provider
         self.show_minis = show_minis
         self._width = 0
+        self._border: tuple[str, str] | None = None
         # (first row, last row + 1, account number) of each block last drawn.
         self.rows: list[tuple[int, int, str]] = []
 
@@ -877,10 +936,12 @@ class ProviderPanel(Static):
         return None if snap is None else snap.accounts
 
     def update_border(self) -> None:
-        self.border_title = PROVIDER_LABELS[self.provider]
-        self.border_subtitle = account_count_note(self.provider, len(self.accounts() or ()))
+        border = PROVIDER_LABELS[self.provider], account_count_note(self.provider, len(self.accounts() or ()))
+        if border != self._border:  # setting a title repaints, whatever it says
+            self._border = border
+            self.border_title, self.border_subtitle = border
 
-    def render(self) -> Text:
+    def text(self) -> Text:
         app: "CswapApp" = self.app  # type: ignore[assignment]
         palette = Palette.from_theme(app.current_theme)
         accounts = self.accounts()
@@ -912,9 +973,9 @@ class ProviderPanel(Static):
             )
             if acc.is_active:
                 common["cols"] = Columns()
-                blocks.append(account_block(acc, self.provider, threshold_for=app.bar_threshold, **common))
+                blocks.append(account_block(aged(acc, now), self.provider, threshold_for=app.bar_threshold, **common))
             else:
-                blocks.append(compact_block(acc, self.provider, **common))
+                blocks.append(compact_block(aged(acc, now), self.provider, **common))
         if not blocks:
             self.rows = []
             return Text(app.gettext("no active managed login"), style=palette.muted)

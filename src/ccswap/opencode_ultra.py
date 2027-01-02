@@ -26,7 +26,7 @@ from typing import Any
 
 from ccswap import paths
 from ccswap.exceptions import ClaudeSwitchError, LockError
-from ccswap.fsutil import atomic_write_text
+from ccswap.fsutil import atomic_write_text, stat_stamp
 from ccswap.json_output import (
     SCHEMA_VERSION,
     USAGE_PILOT_EXPIRED,
@@ -34,8 +34,9 @@ from ccswap.json_output import (
     usage_row_fields,
 )
 from ccswap.locking import FileLock
-from ccswap.models import AccountSnapshot, AccountsSnapshot
+from ccswap.models import AccountSnapshot, AccountsSnapshot, check_shown
 from ccswap.notify import EventNotifier
+from ccswap.pace import iso_utc
 from ccswap.settings import load_ui_settings
 from ccswap.usage_store import UsageEntry
 
@@ -135,7 +136,7 @@ class OpenCodeUltraExhaustedEvent:
         return {
             "schemaVersion": SCHEMA_VERSION,
             "event": self.kind,
-            "ts": _iso_utc(time.time()),
+            "ts": iso_utc(time.time()),
             "slot": int(self.slot),
             "email": self.email,
             "dedupKey": self.dedup_key,
@@ -144,20 +145,15 @@ class OpenCodeUltraExhaustedEvent:
         }
 
 
-def _iso_utc(epoch_s: float) -> str:
-    return (
-        datetime.fromtimestamp(epoch_s, tz=timezone.utc)
-        .isoformat(timespec="seconds")
-        .replace("+00:00", "Z")
-    )
+def _allowance_402(ts_s: float, message: str) -> tuple[float, str, str, bool]:
+    """``(at, resets_at, message, reset_is_estimated)`` for a spent-allowance error."""
+    delta_s = parse_reset_countdown_seconds(message)
+    estimated = delta_s is None
+    return ts_s, iso_utc(ts_s + (86400 if estimated else delta_s)), message, estimated
 
 
 def _iso_utc_ms(epoch_s: float) -> str:
-    return (
-        datetime.fromtimestamp(epoch_s, tz=timezone.utc)
-        .isoformat(timespec="milliseconds")
-        .replace("+00:00", "Z")
-    )
+    return iso_utc(epoch_s, "milliseconds")
 
 
 def _parse_iso_ts(value: object) -> float | None:
@@ -932,7 +928,7 @@ class OpenCodeUltraAccountSwitcher:
         if _ALLOWANCE_402_RE.search(combined_output):
             now = time.time()
             delta_s = parse_reset_countdown_seconds(combined_output)
-            resets_at_iso = _iso_utc(now + delta_s) if delta_s is not None else None
+            resets_at_iso = iso_utc(now + delta_s) if delta_s is not None else None
             return {
                 "exhausted": True,
                 "exhaustedAt": _iso_utc_ms(now),
@@ -1068,7 +1064,7 @@ class OpenCodeUltraAccountSwitcher:
                         "sub": validated["sub"],
                         "slug": slug,
                         "xdgDir": rel_xdg,
-                        "added": _iso_utc(time.time()),
+                        "added": iso_utc(time.time()),
                         "active": False,
                         "disabled": False,
                         "standby": False,
@@ -1310,15 +1306,8 @@ class OpenCodeUltraAccountSwitcher:
                     if latest_ineligible is None or ts_s > latest_ineligible[0]:
                         latest_ineligible = (ts_s, err_msg)
                 elif _ALLOWANCE_402_RE.search(err_msg):
-                    delta_s = parse_reset_countdown_seconds(err_msg)
-                    if delta_s is not None:
-                        resets_iso = _iso_utc(ts_s + delta_s)
-                        estimated = False
-                    else:
-                        resets_iso = _iso_utc(ts_s + 86400)
-                        estimated = True
                     if latest_402 is None or ts_s > latest_402[0]:
-                        latest_402 = (ts_s, resets_iso, err_msg, estimated)
+                        latest_402 = _allowance_402(ts_s, err_msg)
             elif _is_completed_turn(data):
                 if latest_success_ts is None or ts_s > latest_success_ts:
                     latest_success_ts = ts_s
@@ -1393,9 +1382,9 @@ class OpenCodeUltraAccountSwitcher:
                         parsed_data = json.loads(raw_data)
                     except ValueError:
                         parsed_data = {}
-                elif isinstance(raw_data, dict):
-                    parsed_data = raw_data
                 else:
+                    parsed_data = raw_data
+                if not isinstance(parsed_data, dict):
                     parsed_data = {}
                 clean_data: dict[str, Any] = {}
                 # Normalize with the same extractors the scanner uses, so a row that counts
@@ -1488,6 +1477,8 @@ class OpenCodeUltraAccountSwitcher:
                 data = raw_data
             else:
                 continue
+            if not isinstance(data, dict):
+                continue
             provider_id, model_id = _extract_model_and_provider(data)
             if provider_id != INTEGRATION_ID:
                 continue
@@ -1502,15 +1493,8 @@ class OpenCodeUltraAccountSwitcher:
                     if latest_ineligible is None or ts_s > latest_ineligible[0]:
                         latest_ineligible = (ts_s, err_msg)
                 elif _ALLOWANCE_402_RE.search(err_msg):
-                    delta_s = parse_reset_countdown_seconds(err_msg)
-                    if delta_s is not None:
-                        resets_iso = _iso_utc(ts_s + delta_s)
-                        estimated = False
-                    else:
-                        resets_iso = _iso_utc(ts_s + 86400)
-                        estimated = True
                     if latest_402 is None or ts_s > latest_402[0]:
-                        latest_402 = (ts_s, resets_iso, err_msg, estimated)
+                        latest_402 = _allowance_402(ts_s, err_msg)
             elif _is_completed_turn(data):
                 if latest_success_ts is None or ts_s > latest_success_ts:
                     latest_success_ts = ts_s
@@ -1598,7 +1582,7 @@ class OpenCodeUltraAccountSwitcher:
                     resets_ts = _parse_iso_ts(eff_resets)
                     # Bounded fallback if an older state file has exhaustedAt without resetsAt.
                     if resets_ts is None and exh_ts is not None:
-                        eff_resets = _iso_utc(exh_ts + 86400)
+                        eff_resets = iso_utc(exh_ts + 86400)
                         resets_ts = exh_ts + 86400
                         updates["resetsAt"] = eff_resets
                         updates["resetsAtEstimated"] = True
@@ -1896,7 +1880,7 @@ class OpenCodeUltraAccountSwitcher:
                     conn.execute("ROLLBACK")
                     state = self._read_usage_state(number)
                     state["refreshConflict"] = {
-                        "detectedAt": _iso_utc(time.time()),
+                        "detectedAt": iso_utc(time.time()),
                         "reason": "both canonical and shadow refresh tokens diverged from pre_refresh",
                     }
                     self._write_usage_state(number, state)
@@ -1983,6 +1967,17 @@ class OpenCodeUltraAccountSwitcher:
         for row in credit_rows:
             snaps.append(self._credit_snapshot(row, now))
         return AccountsSnapshot(None, tuple(snaps), now)
+
+    def snapshot_stamp(self) -> tuple | None:
+        """Change token for :meth:`accounts_snapshot` while there is no account
+        or credit key. None once there is one: a pass then reads OpenCode's own
+        databases, which every session writes to."""
+        files = (self.sequence_file, self.credit_keys.registry_file)
+        return None if any(os.path.lexists(path) for path in files) else stat_stamp(files)
+
+    def snapshot_due_at(self, snapshot: AccountsSnapshot, *, store_only: bool = False) -> float:
+        """Without accounts nothing moves with the clock."""
+        return math.inf
 
     @staticmethod
     def _credit_usage_dict(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -2225,10 +2220,13 @@ class OpenCodeUltraAccountSwitcher:
             self._write_usage_state(number, state)
             return state
 
-    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
+    def remove_account(
+        self, identifier: str, assume_yes: bool = False, shown: dict | None = None
+    ) -> None:
         roster = self._roster() if self.sequence_file.exists() else {"accounts": {}}
         key_id = self._credit_key_for(identifier, roster)
         if key_id is not None:
+            check_shown(shown, identifier, f"Gemini API key {key_id}")
             if not assume_yes and input(f"Remove Gemini API credit key {key_id}? [y/N] ").lower() != "y":
                 return
             self.credit_keys.remove(key_id)
@@ -2245,6 +2243,7 @@ class OpenCodeUltraAccountSwitcher:
         with self._lock():
             data = self._roster()
             number = self._resolve(identifier, data)
+            check_shown(shown, number, data["accounts"][number]["email"])
             if confirmed is not None and confirmed != (number, str(data["accounts"][number]["sub"])):
                 raise OpenCodeUltraError(
                     f"OpenCode Ultra accounts changed while confirming; run remove {identifier} again"

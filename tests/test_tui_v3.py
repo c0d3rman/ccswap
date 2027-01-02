@@ -166,19 +166,19 @@ async def test_arrow_keys_step_the_tabs_and_wrap_without_saving(tmp_path):
         await settle(pilot)
         assert app._view == "codex"  # startup shows the saved view
         seen = []
-        for _ in range(5):
+        for _ in range(6):
             await pilot.press("right")
             await settle(pilot)
             seen.append(app._view)
-        assert seen == ["agy", "opencode-ultra", "combined", "claude", "codex"]  # wraps
+        assert seen == ["agy", "opencode-ultra", "grok", "combined", "claude", "codex"]  # wraps
         await pilot.press("left")
         await settle(pilot)
         assert app._view == "claude"
         await pilot.press("left", "left")
         await settle(pilot)
-        assert app._view == "opencode-ultra"  # wraps backwards
+        assert app._view == "grok"  # wraps backwards
         shown = [p.provider for p in app.screen.query("ProviderPanel") if p.display]
-        assert shown == ["opencode-ultra"] or shown == []
+        assert shown == ["grok"] or shown == []
     assert _saved(tmp_path) == before
 
 
@@ -359,7 +359,7 @@ async def test_settings_rows_show_values_hints_and_config_line(tmp_path):
         screen = app.screen
         rows = {r.action_id: r for r in screen.query("SettingRow")}
         assert rows["setting:threshold5h"].value == "80%"
-        await pilot.press(*["down"] * 6)  # Display rows, then Threshold
+        await pilot.press(*["down"] * 7)  # Display rows, Auto-switch, then Threshold
         await pilot.press("down")  # 5h gate
         await settle(pilot)
         line = str(rows["setting:threshold5h"].query_one("Static").render())
@@ -373,7 +373,7 @@ async def test_settings_rows_show_values_hints_and_config_line(tmp_path):
         assert str(screen.query_one("#setting-help").render()).endswith(
             "$ ccswap config unset autoswitch.threshold7d   # inherits 90%"
         )
-        await pilot.press(*["up"] * 6)  # Mask account info: an on/off row
+        await pilot.press(*["up"] * 7)  # Mask account info: an on/off row
         await settle(pilot)
         assert "[  off]" in str(rows["setting:mask"].query_one("Static").render())
         await pilot.press("enter")
@@ -400,7 +400,7 @@ async def test_settings_section_list_becomes_a_switcher_under_100_cols(tmp_path)
         assert not app.screen.query_one("#section-title").display or app.screen.has_class("-narrow")
         await pilot.click("#settings-sections", offset=(1 + 10 + 1, 0))  # Auto-switch
         await settle(pilot)
-        assert app.screen.query_one("#menu").highlighted_child.action_id == "setting:threshold"
+        assert app.screen.query_one("#menu").highlighted_child.action_id == "service:auto"
 
 
 @pytest.mark.asyncio
@@ -588,10 +588,10 @@ async def test_sidebar_shows_at_120_cols_and_hides_below_live(tmp_path):
         assert sidebar.display and sidebar.region.width == 44
         assert "#1 → #2 at 90% of 5h" in str(app.screen.query_one("#up-next").render())
         assert "#2 → #1" in str(app.screen.query_one("#recent-switches").render())
-        app.step_view(-1)  # OpenCode Ultra: manual switching only, no switches logged
+        app.step_view(-1)  # Grok: manual switching only, no switches logged
         await settle(pilot)
         assert str(app.screen.query_one("#recent-switches").render()) == "no switches logged yet"
-        assert str(app.screen.query_one("#up-next").render()) == "OpenCode  manual switching only"
+        assert str(app.screen.query_one("#up-next").render()) == "Grok  manual switching only"
         app.step_view(1)
         await settle(pilot)
         for width, shown in ((119, False), (120, True), (100, False), (80, False), (125, True)):
@@ -601,6 +601,37 @@ async def test_sidebar_shows_at_120_cols_and_hides_below_live(tmp_path):
             panels = app.screen.query_one("#accounts-panel")
             assert panels.region.right <= (sidebar.region.x if shown else width)
         assert not any(c[0] in ("switch", "switch_to") for c in claude.calls)  # read-only
+
+
+@pytest.mark.asyncio
+async def test_a_covered_sidebar_waits_until_its_screen_is_back(tmp_path, monkeypatch):
+    from ccswap.tui.modals import ConfirmModal
+    from ccswap.tui.sidebar import Sidebar
+
+    fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+    app = make_app(fake, manual_poll=True)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await settle(pilot)
+        sidebar = app.screen.query_one(Sidebar)
+        computed = []
+        compute = sidebar._compute_once
+        monkeypatch.setattr(
+            sidebar, "_compute_once", lambda *a: computed.append(1) or compute(*a))
+        app.push_screen(ConfirmModal("sure?"))
+        await pilot.pause()
+        sidebar.update_panels()
+        await settle(pilot)
+        assert len(computed) == 1  # still on view around the dialog
+        app.pop_screen()
+        app.action_open_watch()
+        await settle(pilot)
+        computed.clear()
+        sidebar.update_panels()
+        await settle(pilot)
+        assert computed == []
+        app.pop_screen()
+        await settle(pilot)
+        assert computed
 
 
 def test_sidebar_compute_failure_does_not_freeze_it(monkeypatch):
@@ -799,7 +830,7 @@ async def test_left_moves_to_the_section_pane_and_back(tmp_path):
         assert _shown_rows(screen) == ["setting:theme", "setting:view", "setting:mask", "setting:star", "setting:quota", "setting:quotaLabels"]
         await pilot.press("down")
         await settle(pilot)
-        assert _shown_rows(screen)[0] == "setting:threshold"  # the rows follow the section
+        assert _shown_rows(screen)[0] == "service:auto"  # the rows follow the section
         await pilot.press("down", "down")  # wraps
         await settle(pilot)
         assert screen._section == 0
@@ -812,7 +843,7 @@ async def test_left_moves_to_the_section_pane_and_back(tmp_path):
         assert menu.highlighted_child.action_id == "claude:claude.statusline"
         await pilot.press("left", "up", "enter")  # Enter opens a section too
         await settle(pilot)
-        assert menu.highlighted_child.action_id == "setting:threshold"
+        assert menu.highlighted_child.action_id == "service:auto"
         await pilot.press("left", "left")  # ← on the section list leaves
         await settle(pilot)
         assert type(app.screen).__name__ == "DashboardScreen"
@@ -834,7 +865,7 @@ async def test_narrow_settings_arrows_switch_sections(tmp_path):
         menu = screen.query_one("#menu", ListView)
         await pilot.press("right")
         await settle(pilot)
-        assert menu.highlighted_child.action_id == "setting:threshold"
+        assert menu.highlighted_child.action_id == "service:auto"
         await pilot.press("right")
         await settle(pilot)
         assert menu.highlighted_child.action_id == "claude:claude.statusline"
@@ -871,7 +902,7 @@ async def test_enter_edits_a_row_and_esc_restores_it(tmp_path):
     app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
     async with app.run_test(size=(132, 40)) as pilot:
         screen = await _open_settings(pilot)
-        await pilot.press(*["down"] * 6)  # Threshold (unset: 90)
+        await pilot.press(*["down"] * 7)  # Threshold (unset: 90)
         await pilot.press("enter")
         await settle(pilot)
         row = next(r for r in screen.query(SettingRow) if r.action_id == "setting:threshold")
@@ -889,7 +920,7 @@ async def test_enter_edits_a_row_and_esc_restores_it(tmp_path):
         after.pop("schemaVersion")  # set_setting stamps it on any write
         assert after.get("autoswitch", {}) == {} and after["ui"] == json.loads(before)["ui"]
         assert type(app.screen).__name__ == "SettingsScreen"  # Esc cancelled, didn't leave
-        await pilot.press(*["up"] * 6, "enter", "right", "enter")  # Theme: dark → light, kept
+        await pilot.press(*["up"] * 7, "enter", "right", "enter")  # Theme: dark → light, kept
         await settle(pilot)
         assert app._theme_name == "light" and screen._editing is None
         assert json.loads((tmp_path / "settings.json").read_text())["ui"]["theme"] == "light"
@@ -913,13 +944,13 @@ async def test_quota_choice_and_threshold_use_the_same_units(tmp_path):
         await settle(pilot)
         assert setting_values(screen)["setting:quotaLabels"] == "Neither"
         assert setting_values(screen)["setting:threshold"] == "10%"
-        await pilot.press("down", "enter", "right", "enter")
+        await pilot.press("down", "down", "enter", "right", "enter")  # past Auto-switch
         await settle(pilot)
         saved = json.loads((tmp_path / "settings.json").read_text())
         assert saved["ui"]["quotaDisplay"] == "remaining" and saved["ui"]["quotaLabels"] == "none"
         assert saved["autoswitch"]["threshold"] == 85
         assert setting_values(screen)["setting:threshold"] == "15%"
-        await pilot.press("up", "enter", "left", "enter")  # Both labels enabled
+        await pilot.press("up", "up", "enter", "left", "enter")  # Both labels enabled
         await settle(pilot)
         assert setting_values(screen)["setting:threshold"] == "15% left"
         await pilot.press("up", "enter", "left", "enter")  # Count up with the same labels
@@ -1107,7 +1138,7 @@ async def test_inherit_labels_show_weekly_threshold(tmp_path):  # 5
         assert values["setting:threshold5h"] == "inherit (90%)"
         assert values["setting:threshold7d"] == "inherit (80%)"
         assert values["setting:fable"] == "inherit (80%)"
-        await pilot.press(*["down"] * 8)  # Weekly gate
+        await pilot.press(*["down"] * 9)  # Weekly gate
         await settle(pilot)
         assert str(screen.query_one("#setting-help").render()).endswith(
             "ccswap config unset autoswitch.threshold7d   # inherits 80%"
@@ -1132,7 +1163,7 @@ async def test_masking_from_any_path_relabels_an_open_account_menu(tmp_path, pat
         else:
             app.apply_mask(True)  # what the palette's command calls
         await settle(pilot)
-        labels = [label for label, _id in dashboard._menu_stack[-1][1]]
+        labels = [label for label, *_ in dashboard._menu_stack[-1][1]]
         assert any("a•••e@a•••.com" in label for label in labels)
         assert not any("alice@acme.com" in label for label in labels)
 
@@ -1440,7 +1471,7 @@ async def test_star_hint_in_the_header_star_key_and_settings_row(tmp_path, monke
         await settle(pilot)
         header = app.screen.query_one(HeaderBar)
         assert str(header.render()).rstrip().endswith("★ star on GitHub *")
-        await pilot.resize_terminal(90, 24)
+        await pilot.resize_terminal(96, 24)
         await settle(pilot)
         assert str(header.render()).rstrip().endswith("★ star on GitHub *")  # still fits
         app.mask_accounts = True
@@ -1523,3 +1554,135 @@ async def test_clicking_the_header_star_stars_ccswap(tmp_path, monkeypatch):
         await settle(pilot)
         await pilot.pause(0.2)
         assert starred and app.star_hint == "thanks"
+
+
+# ---------------------------------------------------------------------------
+# settings: the background auto-switch row
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def auto_service(monkeypatch):
+    """A fake background service: ``state`` is what launchd would say."""
+    from types import SimpleNamespace
+
+    from ccswap import launch_agent
+
+    fake = SimpleNamespace(state="off", calls=[], error=None)
+
+    def set_auto(on, backup_dir):
+        fake.calls.append((on, backup_dir))
+        if fake.error is not None:
+            raise fake.error
+        fake.state = "on" if on else "off"
+
+    monkeypatch.setattr(launch_agent, "auto_state", lambda: fake.state)
+    monkeypatch.setattr(launch_agent, "set_auto", set_auto)
+    return fake
+
+
+def _auto_row(screen) -> str:
+    row = next(r for r in screen.query("SettingRow") if r.action_id == "service:auto")
+    return str(row.query_one("Static").render())
+
+
+def _notices(app) -> list[str]:
+    return [n.message for n in app._notifications]
+
+
+async def _on_auto_row(pilot):
+    screen = await _open_settings(pilot)
+    await pilot.press(*["down"] * 6)
+    await settle(pilot)
+    assert screen.query_one("#menu").highlighted_child.action_id == "service:auto"
+    return screen
+
+
+@pytest.mark.asyncio
+async def test_auto_switch_row_turns_the_service_on_and_off(tmp_path, auto_service):
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(132, 40)) as pilot:
+        screen = await _on_auto_row(pilot)
+        assert "[  off]" in _auto_row(screen)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert type(app.screen).__name__ == "ConfirmModal"  # it switches accounts: ask first
+        await pilot.press("n")
+        await settle(pilot)
+        assert auto_service.calls == [] and "[  off]" in _auto_row(screen)
+        await pilot.press("enter")
+        await settle(pilot)
+        await pilot.press("y")
+        await settle(pilot)
+        assert auto_service.calls == [(True, tmp_path)]
+        assert "[● on ]" in _auto_row(screen) and "Auto-switch is on" in _notices(app)
+        await pilot.press("enter")  # off needs no confirmation
+        await settle(pilot)
+        assert auto_service.calls[1:] == [(False, tmp_path)]
+        assert "[  off]" in _auto_row(screen)
+    assert not (tmp_path / "settings.json").exists()  # the service is the state
+
+
+@pytest.mark.asyncio
+async def test_auto_switch_row_reports_a_failure_and_stays_off(tmp_path, auto_service):
+    from ccswap.exceptions import LockError
+
+    auto_service.error = LockError("Another Claude auto-switch is already running (process 7).")
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(132, 40)) as pilot:
+        screen = await _on_auto_row(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        await pilot.press("y")
+        await settle(pilot)
+        assert "[  off]" in _auto_row(screen)
+        assert any("already running (process 7)" in n for n in _notices(app))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state, shown, calls", [("stopped", "stopped", [False]), ("unsupported", "macOS only", [])]
+)
+async def test_auto_switch_row_without_a_running_service(tmp_path, auto_service, state, shown, calls):
+    auto_service.state = state
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(132, 40)) as pilot:
+        screen = await _on_auto_row(pilot)
+        assert shown in _auto_row(screen) and "●" not in _auto_row(screen)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert type(app.screen).__name__ == "SettingsScreen"
+        assert [on for on, _ in auto_service.calls] == calls  # stopped: removed, no longer back at login
+
+
+@pytest.mark.asyncio
+async def test_auto_switch_row_ignores_enter_while_it_is_working(tmp_path, auto_service):
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(132, 40)) as pilot:
+        screen = await _on_auto_row(pilot)
+        screen._auto_busy = True
+        await pilot.press("enter")
+        await settle(pilot)
+        assert type(app.screen).__name__ == "SettingsScreen" and auto_service.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state, keys, told",
+    [
+        ("on", ("right", "enter"), True),
+        ("on", ("right", "escape"), False),  # put back: nothing to apply
+        ("on", ("enter",), False),  # unchanged
+        ("off", ("right", "enter"), False),
+    ],
+)
+async def test_a_kept_auto_switch_edit_says_the_service_needs_a_restart(
+    tmp_path, auto_service, state, keys, told
+):
+    auto_service.state = state
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(132, 40)) as pilot:
+        await _on_auto_row(pilot)
+        await pilot.press("down", "enter", *keys)  # Threshold
+        await settle(pilot)
+        assert any("off and on" in n for n in _notices(app)) is told

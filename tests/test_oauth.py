@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
 import os
+import socket
 import ssl
 import time
 import urllib.error
+import urllib.request
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -33,6 +37,63 @@ class TestExtractAccessToken:
 
     def test_empty_string(self):
         assert oauth.extract_access_token("") is None
+
+
+class TestOpenNoRedirect:
+    """A redirect is the caller's error to see; no second request is made."""
+
+    @pytest.mark.parametrize("method,status", [
+        ("GET", 301), ("GET", 302), ("GET", 303), ("GET", 307), ("GET", 308),
+        ("POST", 302), ("POST", 307),
+    ])
+    @pytest.mark.parametrize("own_context", [False, True])
+    def test_a_redirect_is_raised_and_not_followed(
+        self, real_open_no_redirect, redirecting_pair, method, status, own_context
+    ):
+        url, received = redirecting_pair(status)
+        req = urllib.request.Request(
+            url, headers={"Authorization": "Bearer tok"}, method=method,
+            data=b"{}" if method == "POST" else None,
+        )
+        context = ssl.create_default_context() if own_context else None
+        with pytest.raises(urllib.error.HTTPError) as raised:
+            oauth.open_no_redirect(req, timeout=5, context=context)
+        raised.value.close()
+        assert raised.value.code == status
+        assert received == {"first": ["Bearer tok"], "elsewhere": []}
+
+    def test_an_answer_that_is_no_redirect_comes_back(
+        self, real_open_no_redirect, redirecting_pair
+    ):
+        url, received = redirecting_pair(200)
+        with oauth.open_no_redirect(urllib.request.Request(url), timeout=5) as resp:
+            assert (resp.status, resp.read()) == (200, b"{}")
+        assert received["elsewhere"] == []
+
+    def test_the_context_reaches_the_https_handler(self):
+        context = ssl.create_default_context()
+        opener = oauth._build_no_redirect_opener(urllib.request.HTTPSHandler(context=context))
+        assert [h._context for h in opener.handlers
+                if isinstance(h, urllib.request.HTTPSHandler)] == [context]
+
+    def test_only_requests_without_a_credential_use_urlopen(self):
+        src = Path(oauth.__file__).parent
+        users = {p.name for p in src.rglob("*.py")
+                 if "request.urlopen(" in p.read_text(encoding="utf-8")}
+        assert users == {"telemetry.py", "update_check.py"}
+
+    def test_a_redirected_usage_request_spends_no_refresh_token(self):
+        creds = json.dumps({"claudeAiOauth": {"accessToken": "at", "refreshToken": "rt"}})
+        redirect = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/usage", 302, "Found", None, None
+        )
+        refresh_via = MagicMock()
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=redirect):
+            outcome = oauth.try_fetch_usage_for_account(
+                "2", "a@example.com", creds, is_active=False, refresh_via=refresh_via
+            )
+        assert (outcome.usage, outcome.error) == (None, "http-302")
+        refresh_via.assert_not_called()
 
 
 class TestAccountHeadroom:
@@ -268,8 +329,19 @@ class TestWindowResetPassed:
         assert not oauth.window_reset_passed(window)
 
 
+_TOKEN_CREDS = json.dumps({"claudeAiOauth": {"accessToken": "sk-test-token"}})
+
+
+def _fetch_usage(token):
+    return oauth.build_usage_result(oauth.request_usage_data(token))
+
+
+def _usage_for_account(*args, **kwargs):
+    return oauth.try_fetch_usage_for_account(*args, **kwargs).usage
+
+
 class TestFetchUsage:
-    """Test fetch_usage."""
+    """Request, then normalize, a usage reading."""
 
     def test_success(self):
         from datetime import timedelta
@@ -288,7 +360,7 @@ class TestFetchUsage:
              patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.now.return_value = fixed_now
-            result = oauth.fetch_usage("sk-test-token")
+            result = _fetch_usage("sk-test-token")
 
         assert result["five_hour"]["pct"] == 22.0
         assert result["seven_day"]["pct"] == 61.0
@@ -296,7 +368,7 @@ class TestFetchUsage:
 
     def test_network_error(self):
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=Exception("timeout")):
-            result = oauth.fetch_usage("sk-test-token")
+            result = _usage_for_account("1", "a@example.com", _TOKEN_CREDS, True)
         assert result is None
 
     def test_http_error_logs_in_debug_mode(self, capsys):
@@ -315,7 +387,7 @@ class TestFetchUsage:
             )
 
             with patch("ccswap.oauth.urllib.request.urlopen", side_effect=http_error):
-                result = oauth.fetch_usage("sk-test-token")
+                result = _usage_for_account("1", "a@example.com", _TOKEN_CREDS, True)
 
             assert result is None
             debug_output = capsys.readouterr().err
@@ -332,7 +404,7 @@ class TestFetchUsage:
         mock_response.__exit__ = MagicMock(return_value=False)
 
         with patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response):
-            result = oauth.fetch_usage("sk-test-token")
+            result = _fetch_usage("sk-test-token")
         assert result is None
 
     def test_null_resets_at(self):
@@ -353,7 +425,7 @@ class TestFetchUsage:
              patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.now.return_value = fixed_now
-            result = oauth.fetch_usage("sk-test-token")
+            result = _fetch_usage("sk-test-token")
 
         assert result is not None
         assert result["five_hour"]["pct"] == 0.0
@@ -370,7 +442,7 @@ class TestFetchUsage:
         mock_response.__enter__ = lambda s: s
         mock_response.__exit__ = MagicMock(return_value=False)
         with patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response):
-            return oauth.fetch_usage("sk-test-token")
+            return _fetch_usage("sk-test-token")
 
     def test_extra_usage_complete(self):
         """All extra_usage fields populated — spend, five_hour, and seven_day all present."""
@@ -494,7 +566,7 @@ class TestFetchUsage:
              patch("ccswap.oauth.datetime") as mock_dt:
             mock_dt.fromisoformat = datetime.fromisoformat
             mock_dt.now.return_value = fixed_now
-            result = oauth.fetch_usage("sk-test-token")
+            result = _fetch_usage("sk-test-token")
 
         assert result is not None
         # Only the model-scoped entry is surfaced; session/weekly_all (scope=None) are not.
@@ -548,7 +620,7 @@ class TestRefreshOAuthCredentials:
             return mock_response
 
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
-            refreshed = oauth.refresh_oauth_credentials(self._make_credentials())
+            refreshed = oauth.try_refresh_oauth_credentials(self._make_credentials()).credentials
 
         assert refreshed is not None
         assert seen_body["grant_type"] == "refresh_token"
@@ -572,7 +644,7 @@ class TestRefreshOAuthCredentials:
         before = time.time()
 
         with patch("ccswap.oauth.urllib.request.urlopen", return_value=mock_response):
-            refreshed = oauth.refresh_oauth_credentials(json.dumps(creds))
+            refreshed = oauth.try_refresh_oauth_credentials(json.dumps(creds)).credentials
 
         stored = json.loads(refreshed)["claudeAiOauth"]["refreshTokenExpiresAt"]
         if expected == "kept":
@@ -621,6 +693,17 @@ class TestTryRefreshOAuthCredentials:
         assert outcome.credentials is None
         assert outcome.error == "invalid_grant"
 
+    def test_a_redirect_from_the_token_address_is_transient_and_not_followed(
+        self, real_open_no_redirect, redirecting_pair, monkeypatch
+    ):
+        """urllib's own opener repeats a 302'd POST as a GET to the address
+        named, and that address's answer here would mark the login dead."""
+        url, received = redirecting_pair(302, (400, b'{"error": "invalid_grant"}'))
+        monkeypatch.setattr(oauth, "OAUTH_TOKEN_URL", url)
+        outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+        assert outcome == oauth.RefreshOutcome(None, "transient")
+        assert received == {"first": [None], "elsewhere": []}
+
     def test_400_without_marker_is_transient(self):
         err = self._http_error(400, b'{"error": "temporarily_unavailable"}')
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=err):
@@ -640,6 +723,30 @@ class TestTryRefreshOAuthCredentials:
         ):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.error == "transient"
+
+    @pytest.mark.parametrize(
+        "failure, not_sent",
+        [
+            (urllib.error.URLError("dns"), True),
+            (urllib.error.URLError(socket.gaierror()), True),
+            (urllib.error.URLError(ConnectionRefusedError()), True),
+            (urllib.error.URLError(ssl.SSLCertVerificationError()), False),
+            (urllib.error.URLError(TimeoutError()), False),
+            (urllib.error.URLError(socket.timeout()), False),
+            (urllib.error.URLError(OSError(errno.ENETUNREACH, "x")), True),
+            (urllib.error.URLError(OSError(errno.EHOSTUNREACH, "x")), True),
+            (urllib.error.URLError(OSError(errno.ENETDOWN, "x")), True),
+            (urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "x")), True),
+            (TimeoutError("timed out"), False),
+        ],
+    )
+    def test_a_network_layer_failure_is_marked_offline(
+        self, failure, not_sent
+    ):
+        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=failure):
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+        assert outcome.error == "transient"
+        assert outcome.offline is not_sent
 
     def test_no_reply_is_logged_with_the_generation(self, caplog):
         """A refresh that got no reply may still have been consumed server-side,
@@ -849,11 +956,6 @@ class TestTryRefreshOAuthCredentials:
         outcome = oauth.try_refresh_oauth_credentials("not json")
         assert outcome.error == "transient"
 
-    def test_wrapper_returns_none_on_failure(self):
-        err = self._http_error(400, b'{"error": "invalid_grant"}')
-        with patch("ccswap.oauth.urllib.request.urlopen", side_effect=err):
-            assert oauth.refresh_oauth_credentials(self._make_credentials()) is None
-
 
 class TestBuildTokenStatus:
     """Test token status formatting."""
@@ -964,7 +1066,7 @@ class TestFetchUsageForAccount:
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
-            result = oauth.fetch_usage_for_account(
+            result = _usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=False,
                 persist_credentials=persist_mock,
@@ -1009,7 +1111,7 @@ class TestFetchUsageForAccount:
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
-            result = oauth.fetch_usage_for_account(
+            result = _usage_for_account(
                 "2", "test@example.com", credentials,
                 is_active=False,
                 persist_credentials=persist_mock,
@@ -1035,8 +1137,8 @@ class TestFetchUsageForAccount:
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen), \
-             patch("ccswap.oauth.refresh_oauth_credentials") as refresh_mock:
-            result = oauth.fetch_usage_for_account(
+             patch("ccswap.oauth.try_refresh_oauth_credentials") as refresh_mock:
+            result = _usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=False,
             )
@@ -1062,7 +1164,7 @@ class TestFetchUsageForAccount:
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
-            result = oauth.fetch_usage_for_account(
+            result = _usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=False,
             )
@@ -1102,7 +1204,7 @@ class TestFetchUsageForAccount:
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
-            result = oauth.fetch_usage_for_account(
+            result = _usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=False,
                 persist_credentials=persist_mock,
@@ -1138,7 +1240,7 @@ class TestFetchUsageForAccount:
             raise AssertionError(f"Unexpected URL: {req.full_url}")
 
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
-            result = oauth.fetch_usage_for_account(
+            result = _usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=True,
                 persist_credentials=persist_mock,
@@ -1166,7 +1268,7 @@ class TestFetchUsageForAccount:
 
         persist_mock = MagicMock()
         with patch("ccswap.oauth.urllib.request.urlopen", side_effect=mock_urlopen):
-            result = oauth.fetch_usage_for_account(
+            result = _usage_for_account(
                 "1", "test@example.com", credentials,
                 is_active=True,
                 persist_credentials=persist_mock,

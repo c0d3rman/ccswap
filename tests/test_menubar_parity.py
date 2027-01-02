@@ -22,6 +22,7 @@ import pytest
 from ccswap import cli, menubar_controller as mc, menubar_popover as mp
 from ccswap.agy import AgyAccountSwitcher
 from ccswap.codex import CodexAccountSwitcher
+from ccswap.grok import GrokAccountSwitcher
 from ccswap.opencode_ultra import OpenCodeUltraAccountSwitcher
 from ccswap.providers import PROVIDERS
 from ccswap.settings import AutoSwitchSettings
@@ -33,6 +34,7 @@ REAL = {
     "codex": CodexAccountSwitcher,
     "agy": AgyAccountSwitcher,
     "opencode-ultra": OpenCodeUltraAccountSwitcher,
+    "grok": GrokAccountSwitcher,
 }
 ACTIONS = ("switch", "switch_to", "set_account_disabled", "remove_account",
            "add_account", "add_account_from_token")
@@ -46,6 +48,8 @@ def norm(pid, name, args, kwargs):
     params.pop("json_output", None)
     # Where Codex's daemon reload runs (the menu bar: off its main thread), not what is done.
     params.pop("reload_daemon", None)
+    # The account the menu's own question named; the CLI asks inside remove_account.
+    params.pop("shown", None)
     return name, params
 
 
@@ -82,6 +86,8 @@ def menu(tmp_path, monkeypatch):
     ctl = mc.MenuBarController(sws["claude"], tmp_path, tmp_path / "log", notify=lambda *a: None,
                                alert=lambda *a: None, providers=providers)
     ctl._spawn = lambda fn, *a: fn(*a)
+    for pid, sw in sws.items():
+        ctl.states[pid].snapshot = sw.accounts_snapshot()
 
     def send(body, settings=None):
         if settings is not None:

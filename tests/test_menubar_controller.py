@@ -80,8 +80,8 @@ class FakeSwitcher:
     def set_account_disabled(self, identifier, disabled):
         self._record("set_account_disabled", identifier, disabled)
 
-    def remove_account(self, identifier, assume_yes=False):
-        self._record("remove_account", identifier, assume_yes=assume_yes)
+    def remove_account(self, identifier, assume_yes=False, shown=None):
+        self._record("remove_account", identifier, assume_yes=assume_yes, shown=shown)
 
     def add_account(self, slot=None):
         self._record("add_account")
@@ -390,6 +390,37 @@ def test_skipped_codex_reload_is_retried_now_and_then(env, monkeypatch):
     assert len(retries) == 2
 
 
+def test_codex_reload_is_retried_as_soon_as_the_blocking_session_exits(env, monkeypatch):
+    from ccswap import codex_daemon as cd
+
+    ctl, sw = env.ctl, env.sw["codex"]
+    sw.codex_home, sw.backup_dir = env.root / "codex-home", env.root
+    ctl.states["codex"].engine = None
+    monkeypatch.setattr(mc, "_restart_note", lambda spec, daemon=None: f"{spec.id}:{daemon}")
+    monkeypatch.setattr(mc.time, "monotonic", lambda: 1000.0)  # never a minute later
+    monkeypatch.setattr(cd, "reload_after_switch", lambda home, state=None: cd.SKIPPED_SESSIONS)
+    blockers, alive, retries = [500], [True], []
+    monkeypatch.setattr(cd, "blocking_sessions", lambda home, state: list(blockers))
+    monkeypatch.setattr(cd, "process_alive", lambda pid: alive[0])
+    monkeypatch.setattr(cd, "retry_pending", lambda home, state: None)
+
+    def after_exit(home, state):
+        retries.append(1)
+        blockers.clear()
+        return cd.RESTARTED
+
+    monkeypatch.setattr(cd, "retry_after_exit", after_exit)
+    ctl._maybe_retry_daemon_reload()
+    ctl._reload_codex_daemon(sw, "Codex account switched")
+    ctl._maybe_retry_daemon_reload()
+    assert retries == []  # still open
+    alive[0] = False
+    ctl._maybe_retry_daemon_reload()
+    ctl._maybe_retry_daemon_reload()
+    assert retries == [1]
+    assert env.notes[-1] == ("ccswap", "Codex background server", "codex:restarted")
+
+
 def test_codex_retry_that_cannot_start_does_not_block_later_ones(env):
     ctl, sw = env.ctl, env.sw["codex"]
     sw.codex_home, sw.backup_dir = env.root / "codex-home", env.root
@@ -431,7 +462,7 @@ def test_capability_gates(env):
 def test_remove_add_token_and_refresh_creds(env):
     ctl = env.ctl
     assert ctl.remove("codex", 1)
-    assert env.sw["codex"].calls == [("remove_account", ("1",), {"assume_yes": True})]
+    assert env.sw["codex"].calls == [("remove_account", ("1",), {"assume_yes": True, "shown": None})]
     assert ctl.add_token("a@x.com", " tok ") and env.sw["claude"].calls[-1][0] == "add_account_from_token"
     assert ctl.refresh_creds() is False  # no active login
     assert "No active Claude Code login" in env.alerts[-1][1]
@@ -915,6 +946,19 @@ def test_manual_switch_holds_and_resume_releases(env, monkeypatch):
     assert ctl.resume_auto("codex") is False  # no engine there
 
 
+@pytest.mark.parametrize("reason, held", [
+    ("unmanaged-account", False), ("no-valid-target", False), ("already-active", True), ("activated", True),
+])
+def test_a_refused_switch_starts_no_manual_hold(env, monkeypatch, reason, held):
+    monkeypatch.setattr(mc, "_engine_class", lambda pid: Holding if pid == "claude" else None)
+    ctl = refreshed(env)
+    env.ctl._spawn = lambda fn, *a: None
+    ctl.set_auto("claude", True)
+    monkeypatch.setattr(env.sw["claude"], "switch_to", lambda *a, **kw: {"switched": False, "reason": reason})
+    assert ctl.switch_to("claude", 2)
+    assert (("note", "2") in ctl.states["claude"].engine.calls) is held
+
+
 def test_resume_auto_goes_through_the_bridge(env, monkeypatch):
     monkeypatch.setattr(mc, "_engine_class", lambda pid: Holding if pid == "claude" else None)
     ctl = refreshed(env)
@@ -962,3 +1006,41 @@ def test_add_login_refuses_a_provider_whose_add_needs_a_terminal(env):
     assert ctl.add_login("codex") is False
     assert called == []
     assert "ccswap codex login" in env.alerts[-1][1]
+
+
+def test_remove_hands_over_the_named_account_and_refreshes_after_a_refusal(env):
+    ctl, sw = env.ctl, env.sw["codex"]
+    refreshed = []
+    ctl.refresh = lambda pid=None, full=False: refreshed.append(pid)
+    ctl._on_main = lambda fn, *a: fn(*a)
+    sw.raise_on = ClaudeSwitchError("Slot 1 now holds another account")
+    assert ctl.remove("codex", 1, {"email": "c@x.com"}) is False
+    assert sw.calls == [("remove_account", ("1",), {"assume_yes": True, "shown": {"email": "c@x.com"}})]
+    assert "another account" in env.alerts[-1][1] and refreshed == ["codex"]
+
+
+@pytest.mark.parametrize("action", ["switch_to", "switch"])
+def test_a_claude_switch_that_did_not_happen_is_not_announced_as_one(env, monkeypatch, action):
+    ctl, sw = env.ctl, env.sw["claude"]
+    result = {"switched": False, "reason": "no-valid-target", "to": None,
+              "message": "No other accounts have valid stored credentials/config.",
+              "warnings": ["Skipped Account-2 (disabled)"]}
+    asked = []
+    monkeypatch.setattr(sw, action, lambda *a, **kw: asked.append(kw["json_output"]) or result)
+    body = {"provider": "claude", **({"action": "switch", "number": 1} if action == "switch_to"
+                                     else {"action": "rotate", "strategy": "best"})}
+
+    reply = menubar_popover.dispatch(ctl, body)
+    why = "No other accounts have valid stored credentials/config.\nSkipped Account-2 (disabled)"
+    assert asked == [True] and env.notes == [("ccswap", "Claude Code", why)]
+    assert reply["ok"] and reply["restart"] is False and reply["note"] == why
+
+    result.update(reason="unmanaged-account", warnings=[], message="run ccswap --add-account")
+    assert "Add account" in menubar_popover.dispatch(ctl, body)["note"]  # the menu's own entry, not a command
+
+
+def test_a_claude_switch_that_happened_is_announced(env, monkeypatch):
+    ctl, sw = env.ctl, env.sw["claude"]
+    monkeypatch.setattr(sw, "switch_to", lambda *a, **kw: {"switched": True})
+    assert ctl.switch_to("claude", 1)
+    assert [n[1] for n in env.notes] == ["Account switched"] and ctl.last_note is None

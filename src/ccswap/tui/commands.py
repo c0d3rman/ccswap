@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from ccswap.tui.app import CswapApp
 
 # How each provider spells the CLI command that the palette mirrors.
-_CLI = {"claude": "ccswap", "codex": "ccswap codex", "agy": "ccswap agy"}
+_CLI = {"claude": "ccswap", "codex": "ccswap codex", "agy": "ccswap agy", "grok": "ccswap grok"}
 
 
 @dataclass(frozen=True)
@@ -190,7 +190,7 @@ def account_commands(app: "CswapApp") -> list[Command]:
                     provider=name, number=acc.number, email=who
                 ),
                 tr("Same as {cli} remove {number}").format(cli=cli, number=acc.number),
-                partial(app.confirm_remove, p, acc.number, acc.email),
+                partial(app.confirm_remove, p, acc),
             ))
     return _visible(app, out)
 

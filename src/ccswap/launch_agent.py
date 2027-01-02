@@ -45,6 +45,7 @@ LABEL = "com.ccswap.menubar"
 AUTO_LABEL = "com.ccswap.auto"
 HUB_LABEL = "com.ccswap.hub"
 GUARD_LABEL = "com.ccswap.guard"
+KEEPER_LABEL = "com.ccswap.keeper"
 
 # Label -> (subcommand args, launchd ProcessType). A menu bar owner is a UI process;
 # Background would have launchd apply throttled I/O and CPU bands to it. The
@@ -56,6 +57,7 @@ _SERVICES = {
     AUTO_LABEL: (("auto",), "Background"),
     HUB_LABEL: (("hub", "serve"), "Background"),
     GUARD_LABEL: (("guard", "serve"), "Standard"),
+    KEEPER_LABEL: (("keeper", "run"), "Background"),
 }
 
 # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, which covers
@@ -86,6 +88,8 @@ _AUTO_FORWARDED_ENV_KEYS = ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DI
 _UNLOAD_TIMEOUT_SECONDS = 5.0
 _UNLOAD_POLL_SECONDS = 0.1
 _AUTO_STOP_TIMEOUT_SECONDS = 60.0
+# How long turning auto-switch on waits for its process to take the engine lock.
+_AUTO_START_TIMEOUT_SECONDS = 10.0
 
 # The menu bar writes its pid here, in the backup dir, once it handles
 # SIGUSR1 as a restart request. Builds from before that never write it.
@@ -146,7 +150,7 @@ def resolve_program() -> list[str]:
     # From the menu bar, sys.executable is the copy inside the wrapper .app.
     from ccswap.update_check import install_python
 
-    return [install_python(), "-m", "ccswap"]
+    return [install_python(), "-P", "-m", "ccswap"]
 
 
 def _path_env(program: list[str]) -> str:
@@ -165,10 +169,11 @@ def _path_env(program: list[str]) -> str:
 def _forwarded_env(label: str, env: Mapping[str, str]) -> dict[str, str]:
     """Allowlisted variables of ``env`` for the agent."""
     forwarded = {k: env[k] for k in _FORWARDED_ENV_KEYS if k in env}
-    if label in (AUTO_LABEL, HUB_LABEL, GUARD_LABEL):
-        # All three read the installing shell's Claude profile; the hub reads its
-        # Codex home too.
-        keys = _AUTO_FORWARDED_ENV_KEYS + (("CODEX_HOME",) if label == HUB_LABEL else ())
+    if label in (AUTO_LABEL, HUB_LABEL, GUARD_LABEL, KEEPER_LABEL):
+        # All of them use the installing shell's Claude profile; the hub and the
+        # keeper use its Codex home too, and the keeper its Grok home.
+        keys = _AUTO_FORWARDED_ENV_KEYS + (("CODEX_HOME",) if label in (HUB_LABEL, KEEPER_LABEL) else ())
+        keys += ("GROK_HOME",) if label == KEEPER_LABEL else ()
         # Inside `ccswap run` the config dir is a throwaway profile under
         # <backup>/sessions/ (Codex: <backup>/codex/sessions/), which a login
         # service must not pin itself to.
@@ -295,14 +300,14 @@ def _ask_menubar_restart(pid: int, backup_dir: Path | None) -> bool:
     return True
 
 
-def _restart_auto(pid: int, uid: int | None) -> bool:
-    # kickstart -k sends SIGTERM, then SIGKILL once launchd's exit timeout
-    # (5s) runs out, which can cut a switch short. On SIGTERM `auto` exits
-    # after its current tick; start it again once that process is gone.
+def _stop_auto(pid: int, uid: int | None) -> bool:
+    # launchd (kickstart -k, bootout) sends SIGTERM, then SIGKILL once its exit
+    # timeout (5s) runs out, which can cut a switch short. On SIGTERM `auto`
+    # exits after its current tick, so ask first and wait for it.
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
-        pass  # it already exited; just start it again
+        pass  # it already exited
     except OSError:
         return False
     deadline = time.monotonic() + _AUTO_STOP_TIMEOUT_SECONDS
@@ -310,6 +315,12 @@ def _restart_auto(pid: int, uid: int | None) -> bool:
         if time.monotonic() >= deadline:
             return False
         time.sleep(_UNLOAD_POLL_SECONDS)
+    return True
+
+
+def _restart_auto(pid: int, uid: int | None) -> bool:
+    if not _stop_auto(pid, uid):
+        return False
     return _launchctl("kickstart", service_target(AUTO_LABEL, uid)).returncode == 0
 
 
@@ -452,3 +463,51 @@ def uninstall(
         target_plist.unlink()
 
     return {"label": label, "was_loaded": was_loaded, "removed_plist": existed}
+
+
+def auto_state() -> str:
+    """The background auto-switch service as one word.
+
+    ``on`` (running), ``off`` (not installed), ``stopped`` (installed, but it
+    exited: ``auto`` ends cleanly when another engine holds the lock, and
+    launchd leaves a clean exit alone) or ``unsupported`` (not macOS).
+    """
+    if sys.platform != "darwin":
+        return "unsupported"
+    service = status(AUTO_LABEL)
+    if service["pid"] is not None:
+        return "on"
+    return "stopped" if service["installed"] else "off"
+
+
+def set_auto(enabled: bool, backup_dir: Path) -> None:
+    """Turn the background auto-switch service on or off, and see it through.
+
+    Turning it on refuses while another engine runs (the service would start
+    and exit), and returns only once the service runs an engine of its own.
+    """
+    _require_macos()
+    if not enabled:
+        if (pid := status(AUTO_LABEL)["pid"]) is not None:
+            _stop_auto(pid, None)
+        uninstall(AUTO_LABEL)
+        _wait_until_unloaded(AUTO_LABEL)
+        return
+
+    from ccswap.autoswitch import engine_holder, hold_engine_lock
+
+    if status(AUTO_LABEL)["pid"] is not None:
+        return
+    lock = hold_engine_lock(backup_dir, "claude", dry_run=False)  # LockError names the holder
+    if lock is not None:
+        lock.release()
+    install(AUTO_LABEL)
+    deadline = time.monotonic() + _AUTO_START_TIMEOUT_SECONDS
+    while (pid := status(AUTO_LABEL)["pid"]) is None or pid != engine_holder(backup_dir, "claude"):
+        if time.monotonic() >= deadline:
+            if pid is not None:
+                return  # up, only slow to start
+            raise ClaudeSwitchError(
+                f"The auto-switch service did not stay running. See {log_paths(AUTO_LABEL)[1]}"
+            )
+        time.sleep(_UNLOAD_POLL_SECONDS)
